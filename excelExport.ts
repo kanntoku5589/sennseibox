@@ -2,10 +2,9 @@ import ExcelJS from 'exceljs';
 import {
   computeStudentAnnualAverage,
   getAssignmentById,
-  getHighestScore,
   getStoredGradeManagement,
-  getStudentById,
   getStudentAssignmentsView,
+  getStudentById,
   getTeacherSubmissionMatrix,
   isStudentAssigned,
   listAssignments,
@@ -28,9 +27,9 @@ export async function buildClassExcelBuffer(filters?: { grade?: number; classNam
   wb.creator = 'まなびワークス';
   wb.created = new Date();
 
-  const students = listStudents(filters);
-  const assignments = listAssignments(true);
-  const annualGradeData = getStoredGradeManagement('annual', null);
+  const students = await listStudents(filters);
+  const assignments = await listAssignments(true);
+  const annualGradeData = await getStoredGradeManagement('annual', null);
   const rankMap = new Map(annualGradeData.rows.map((r) => [r.studentId, r]));
 
   // Sheet 1: 生徒別一覧・課題別得点
@@ -48,9 +47,9 @@ export async function buildClassExcelBuffer(filters?: { grade?: number; classNam
   styleHeaderRow(ws.getRow(1));
 
   for (const s of students) {
-    const views = getStudentAssignmentsView(s.id);
+    const views = await getStudentAssignmentsView(s.id);
     const viewMap = new Map(views.map((v) => [v.assignment.id, v]));
-    const { annualAverage } = computeStudentAnnualAverage(s.id);
+    const { annualAverage } = await computeStudentAnnualAverage(s.id);
     const rel = rankMap.get(s.id);
 
     const rowValues: Array<string | number | null> = [
@@ -114,13 +113,13 @@ export async function buildAssignmentExcelBuffer(
   wb.creator = 'まなびワークス';
   wb.created = new Date();
 
-  const assignment = getAssignmentById(assignmentId, true);
+  const assignment = await getAssignmentById(assignmentId, true);
   if (!assignment) {
     throw new Error('課題が見つかりません。');
   }
 
-  const rows = getTeacherSubmissionMatrix(assignmentId, filters);
-  const relData = getStoredGradeManagement('assignment', assignmentId);
+  const rows = await getTeacherSubmissionMatrix(assignmentId, filters);
+  const relData = await getStoredGradeManagement('assignment', assignmentId);
   const rankMap = new Map(relData.rows.map((r) => [r.studentId, r.rankLetter]));
 
   const ws = wb.addWorksheet('課題別提出状況');
@@ -180,7 +179,7 @@ export async function buildAssignmentExcelBuffer(
 }
 
 export async function buildStudentExcelBuffer(studentId: number): Promise<Buffer> {
-  const student = getStudentById(studentId);
+  const student = await getStudentById(studentId);
   if (!student) {
     throw new Error('生徒が見つかりません。');
   }
@@ -189,8 +188,8 @@ export async function buildStudentExcelBuffer(studentId: number): Promise<Buffer
   wb.creator = 'まなびワークス';
   wb.created = new Date();
 
-  const { annualAverage, gradedAssignmentCount, totalAssignedCount } = computeStudentAnnualAverage(studentId);
-  const annualRel = getStoredGradeManagement('annual', null);
+  const { annualAverage, gradedAssignmentCount, totalAssignedCount } = await computeStudentAnnualAverage(studentId);
+  const annualRel = await getStoredGradeManagement('annual', null);
   const relRow = annualRel.rows.find((r) => r.studentId === studentId);
 
   const wsSummary = wb.addWorksheet('生徒サマリー');
@@ -220,7 +219,7 @@ export async function buildStudentExcelBuffer(studentId: number): Promise<Buffer
   ]);
   styleHeaderRow(wsDetail.getRow(1));
 
-  const views = getStudentAssignmentsView(studentId);
+  const views = await getStudentAssignmentsView(studentId);
   for (const v of views) {
     if (v.submissions.length === 0) {
       wsDetail.addRow([v.assignment.title, 0, '-', '未提出', '-', '', '', '']);
