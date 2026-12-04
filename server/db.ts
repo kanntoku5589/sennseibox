@@ -1,6 +1,4 @@
-import Database from 'better-sqlite3';
-import fs from 'fs';
-import path from 'path';
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type {
   Assignment,
   ClassGradeSummary,
@@ -11,7 +9,6 @@ import type {
   ReferenceMaterial,
   RelativeGradeRow,
   StudentAssignmentView,
-  StudentGradeSummary,
   StudentRecord,
   Submission,
   SubmissionStatus,
@@ -19,597 +16,519 @@ import type {
 } from '../src/types.ts';
 import { hashPassword } from './auth.ts';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
-export const UPLOADS_DIR = path.resolve(process.cwd(), 'uploads');
+export const MATERIALS_BUCKET = 'materials';
 
-fs.mkdirSync(DATA_DIR, { recursive: true });
-fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+let supabaseInstance: SupabaseClient | null = null;
 
-export const db = new Database(path.join(DATA_DIR, 'school.db'));
-db.pragma('journal_mode = WAL');
-db.pragma('foreign_keys = ON');
-
-db.exec(`
-  CREATE TABLE IF NOT EXISTS teachers (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    teacher_id TEXT NOT NULL UNIQUE,
-    name TEXT NOT NULL,
-    password_hash TEXT NOT NULL,
-    created_at TEXT NOT NULL
-  );
-
-  CREATE TABLE IF NOT EXISTS students (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    grade INTEGER NOT NULL,
-    class_name TEXT NOT NULL,
-    attendance_no INTEGER NOT NULL,
-    name TEXT NOT NULL,
-    password_hash TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    UNIQUE(grade, class_name, attendance_no)
-  );
-
-  CREATE TABLE IF NOT EXISTS assignments (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    title TEXT NOT NULL,
-    prompt TEXT NOT NULL,
-    deadline TEXT NOT NULL,
-    target_type TEXT NOT NULL CHECK(target_type IN ('all', 'specific')),
-    is_transcription INTEGER NOT NULL DEFAULT 0,
-    criteria_json TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-  );
-
-  CREATE TABLE IF NOT EXISTS assignment_targets (
-    assignment_id INTEGER NOT NULL,
-    student_id INTEGER NOT NULL,
-    PRIMARY KEY (assignment_id, student_id),
-    FOREIGN KEY (assignment_id) REFERENCES assignments(id) ON DELETE CASCADE,
-    FOREIGN KEY (student_id) REFERENCES students(id) ON DELETE CASCADE
-  );
-
-  CREATE TABLE IF NOT EXISTS materials (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    assignment_id INTEGER NOT NULL,
-    original_name TEXT NOT NULL,
-    stored_name TEXT NOT NULL,
-    mime_type TEXT NOT NULL,
-    size_bytes INTEGER NOT NULL,
-    is_public INTEGER NOT NULL DEFAULT 1,
-    created_at TEXT NOT NULL,
-    FOREIGN KEY (assignment_id) REFERENCES assignments(id) ON DELETE CASCADE
-  );
-
-  CREATE TABLE IF NOT EXISTS deadline_extensions (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    assignment_id INTEGER NOT NULL,
-    student_id INTEGER NOT NULL,
-    extended_days INTEGER NOT NULL DEFAULT 3,
-    previous_deadline TEXT NOT NULL,
-    new_deadline TEXT NOT NULL,
-    reason TEXT NOT NULL DEFAULT '',
-    extended_by_name TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    FOREIGN KEY (assignment_id) REFERENCES assignments(id) ON DELETE CASCADE,
-    FOREIGN KEY (student_id) REFERENCES students(id) ON DELETE CASCADE
-  );
-
-  CREATE TABLE IF NOT EXISTS submissions (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    assignment_id INTEGER NOT NULL,
-    student_id INTEGER NOT NULL,
-    attempt_number INTEGER NOT NULL,
-    content TEXT NOT NULL,
-    status TEXT NOT NULL CHECK(status IN ('graded', 'ungradable', 'teacher_edited', 'pending')),
-    score INTEGER,
-    strengths TEXT NOT NULL DEFAULT '',
-    improvements TEXT NOT NULL DEFAULT '',
-    ungradable_reason TEXT NOT NULL DEFAULT '',
-    criteria_evaluations_json TEXT NOT NULL DEFAULT '[]',
-    teacher_note TEXT NOT NULL DEFAULT '',
-    graded_by TEXT,
-    submitted_at TEXT NOT NULL,
-    graded_at TEXT,
-    FOREIGN KEY (assignment_id) REFERENCES assignments(id) ON DELETE CASCADE,
-    FOREIGN KEY (student_id) REFERENCES students(id) ON DELETE CASCADE
-  );
-
-  CREATE TABLE IF NOT EXISTS grade_publications (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    scope_type TEXT NOT NULL CHECK(scope_type IN ('annual', 'assignment')),
-    assignment_id INTEGER,
-    a_pct INTEGER NOT NULL DEFAULT 25,
-    b_pct INTEGER NOT NULL DEFAULT 50,
-    c_pct INTEGER NOT NULL DEFAULT 25,
-    is_published INTEGER NOT NULL DEFAULT 0,
-    published_at TEXT,
-    updated_at TEXT NOT NULL,
-    UNIQUE(scope_type, assignment_id),
-    FOREIGN KEY (assignment_id) REFERENCES assignments(id) ON DELETE CASCADE
-  );
-
-  CREATE TABLE IF NOT EXISTS student_relative_grades (
-    publication_id INTEGER NOT NULL,
-    student_id INTEGER NOT NULL,
-    metric_score REAL,
-    rank_letter TEXT CHECK(rank_letter IN ('A', 'B', 'C')),
-    PRIMARY KEY (publication_id, student_id),
-    FOREIGN KEY (publication_id) REFERENCES grade_publications(id) ON DELETE CASCADE,
-    FOREIGN KEY (student_id) REFERENCES students(id) ON DELETE CASCADE
-  );
-`);
-
-export function getTeacherCount(): number {
-  const row = db.prepare('SELECT COUNT(*) as cnt FROM teachers').get() as { cnt: number };
-  return row.cnt;
+export function getSupabase(): SupabaseClient {
+  if (supabaseInstance) return supabaseInstance;
+  const url = (process.env.SUPABASE_URL || '').trim();
+  const key = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+  if (!url || !key) {
+    throw new Error('SUPABASE_URL または SUPABASE_SERVICE_ROLE_KEY が設定されていません。');
+  }
+  supabaseInstance = createClient(url, key, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+  return supabaseInstance;
 }
 
-export function getStudentCount(): number {
-  const row = db.prepare('SELECT COUNT(*) as cnt FROM students').get() as { cnt: number };
-  return row.cnt;
+export async function getTeacherCount(): Promise<number> {
+  const supabase = getSupabase();
+  const { count, error } = await supabase
+    .from('teachers')
+    .select('*', { count: 'exact', head: true });
+  if (error) throw error;
+  return count ?? 0;
 }
 
-export function needsInitialSetup(): boolean {
+export async function getStudentCount(): Promise<number> {
+  const supabase = getSupabase();
+  const { count, error } = await supabase
+    .from('students')
+    .select('*', { count: 'exact', head: true });
+  if (error) throw error;
+  return count ?? 0;
+}
+
+export async function needsInitialSetup(): Promise<boolean> {
   const envPass = (process.env.TEACHER_PASSCODE || '').trim();
-  return getTeacherCount() === 0 && !envPass;
+  const teacherCnt = await getTeacherCount();
+  return teacherCnt === 0 && !envPass;
 }
 
-export function bootstrapEnvTeacherIfConfigured(): void {
+export async function bootstrapEnvTeacherIfConfigured(): Promise<void> {
   const envPass = (process.env.TEACHER_PASSCODE || '').trim();
   if (!envPass) return;
-  const existing = db.prepare('SELECT id FROM teachers WHERE teacher_id = ?').get('teacher01') as { id: number } | undefined;
+  const supabase = getSupabase();
   const hash = hashPassword(envPass);
   const now = new Date().toISOString();
+
+  const { data: existing, error: selErr } = await supabase
+    .from('teachers')
+    .select('id')
+    .eq('teacher_id', 'teacher01')
+    .maybeSingle();
+  if (selErr) throw selErr;
+
   if (!existing) {
-    db.prepare('INSERT INTO teachers (teacher_id, name, password_hash, created_at) VALUES (?, ?, ?, ?)').run(
-      'teacher01',
-      '担当教員',
-      hash,
-      now
-    );
+    const { error: insErr } = await supabase.from('teachers').insert({
+      teacher_id: 'teacher01',
+      name: '担当教員',
+      password_hash: hash,
+      created_at: now,
+    });
+    if (insErr) throw insErr;
   } else {
-    db.prepare('UPDATE teachers SET password_hash = ? WHERE id = ?').run(hash, existing.id);
+    const { error: updErr } = await supabase
+      .from('teachers')
+      .update({ password_hash: hash })
+      .eq('id', existing.id);
+    if (updErr) throw updErr;
   }
 }
 
-export function seedInitialClassData(studentPassword: string): void {
-  const count = getStudentCount();
+export async function seedInitialClassData(studentPassword: string): Promise<void> {
+  const count = await getStudentCount();
   if (count > 0) return;
 
+  const supabase = getSupabase();
   const now = new Date();
   const isoNow = now.toISOString();
   const studentHash = hashPassword(studentPassword);
 
   const sampleStudents = [
-    { grade: 1, className: '1組', attendanceNo: 1, name: '佐藤 陽菜' },
-    { grade: 1, className: '1組', attendanceNo: 2, name: '鈴木 蓮' },
-    { grade: 1, className: '1組', attendanceNo: 3, name: '高橋 葵' },
-    { grade: 1, className: '1組', attendanceNo: 4, name: '田中 陽翔' },
-    { grade: 1, className: '1組', attendanceNo: 5, name: '伊藤 凛' },
-    { grade: 1, className: '1組', attendanceNo: 6, name: '渡辺 湊' },
-    { grade: 1, className: '1組', attendanceNo: 7, name: '山本 結衣' },
-    { grade: 1, className: '1組', attendanceNo: 8, name: '中村 大翔' },
-    { grade: 1, className: '1組', attendanceNo: 9, name: '小林 美咲' },
-    { grade: 1, className: '1組', attendanceNo: 10, name: '加藤 悠真' },
+    { grade: 1, class_name: '1組', attendance_no: 1, name: '佐藤 陽菜', password_hash: studentHash, created_at: isoNow },
+    { grade: 1, class_name: '1組', attendance_no: 2, name: '鈴木 蓮', password_hash: studentHash, created_at: isoNow },
+    { grade: 1, class_name: '1組', attendance_no: 3, name: '高橋 葵', password_hash: studentHash, created_at: isoNow },
+    { grade: 1, class_name: '1組', attendance_no: 4, name: '田中 陽翔', password_hash: studentHash, created_at: isoNow },
+    { grade: 1, class_name: '1組', attendance_no: 5, name: '伊藤 凛', password_hash: studentHash, created_at: isoNow },
+    { grade: 1, class_name: '1組', attendance_no: 6, name: '渡辺 湊', password_hash: studentHash, created_at: isoNow },
+    { grade: 1, class_name: '1組', attendance_no: 7, name: '山本 結衣', password_hash: studentHash, created_at: isoNow },
+    { grade: 1, class_name: '1組', attendance_no: 8, name: '中村 大翔', password_hash: studentHash, created_at: isoNow },
+    { grade: 1, class_name: '1組', attendance_no: 9, name: '小林 美咲', password_hash: studentHash, created_at: isoNow },
+    { grade: 1, class_name: '1組', attendance_no: 10, name: '加藤 悠真', password_hash: studentHash, created_at: isoNow },
   ];
 
-  const insertStudent = db.prepare(
-    'INSERT INTO students (grade, class_name, attendance_no, name, password_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)'
-  );
+  const { data: insertedStudents, error: stuErr } = await supabase
+    .from('students')
+    .insert(sampleStudents)
+    .select('id')
+    .order('id', { ascending: true });
+  if (stuErr) throw stuErr;
 
-  const insertAll = db.transaction(() => {
-    const studentIds: number[] = [];
-    for (const s of sampleStudents) {
-      const info = insertStudent.run(s.grade, s.className, s.attendanceNo, s.name, studentHash, isoNow);
-      studentIds.push(Number(info.lastInsertRowid));
+  const studentIds = (insertedStudents ?? []).map((r) => Number(r.id));
+
+  const pastDeadline = new Date(now.getTime() - 2 * 24 * 60 * 60 * 1000).toISOString();
+  const futureDeadline1 = new Date(now.getTime() + 4 * 24 * 60 * 60 * 1000).toISOString();
+  const futureDeadline2 = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000).toISOString();
+
+  const criteria1: GradingCriterion[] = [
+    { id: 'c1', name: '心情変化の読み取り', description: 'メロスの葛藤や信頼への変化を本文に沿って説明できているか', weight: 40 },
+    { id: 'c2', name: '本文の根拠の引用', description: '主張を支える具体的な場面やセリフに触れているか', weight: 30 },
+    { id: 'c3', name: '文章構成・表記', description: '主語と述語が対応し、誤字脱字なくまとめられているか', weight: 30 },
+  ];
+
+  const criteria2: GradingCriterion[] = [
+    { id: 't1', name: '漢字・仮名遣いの一致', description: '原文の歴史的仮名遣いや漢字を正確に書き写せているか', weight: 60 },
+    { id: 't2', name: '句読点・表記の正確さ', description: '読点（、）や句点（。）の位置に抜けや誤りがないか', weight: 40 },
+  ];
+
+  const criteria3: GradingCriterion[] = [
+    { id: 's1', name: '実験結果からの推論', description: '葉の表裏にワセリンを塗った実験の数値差から理由を考察できているか', weight: 50 },
+    { id: 's2', name: '対照実験の意義', description: '何も塗らない葉を用意する理由を論理的に述べているか', weight: 50 },
+  ];
+
+  const { data: insertedAssignments, error: asgErr } = await supabase
+    .from('assignments')
+    .insert([
+      {
+        title: '国語：『走れメロス』心情変化と信頼の考察',
+        prompt: '『走れメロス』を読み、メロスが途中で挫けそうになりながらも再び走り出した理由と、王ディオニスの心の変化について、本文の具体的な場面を挙げながら200字〜400字程度でまとめなさい。',
+        deadline: pastDeadline,
+        target_type: 'all',
+        is_transcription: 0,
+        criteria_json: JSON.stringify(criteria1),
+        created_at: isoNow,
+        updated_at: isoNow,
+      },
+      {
+        title: '古文書き写し：『竹取物語』冒頭',
+        prompt: '次の『竹取物語』冒頭の一節を、漢字・歴史的仮名遣い・句読点まで一字一句正確に書き写しなさい。\n\n「今は昔、竹取の翁といふものありけり。野山にまじりて竹を取りつつ、よろづのことに使ひけり。名をば、さぬきの造となむいひける。」',
+        deadline: futureDeadline1,
+        target_type: 'all',
+        is_transcription: 1,
+        criteria_json: JSON.stringify(criteria2),
+        created_at: isoNow,
+        updated_at: isoNow,
+      },
+      {
+        title: '理科発展：植物の蒸散実験 考察まとめ',
+        prompt: '葉の表側・裏側・茎それぞれにワセリンを塗った3つの条件と、何も塗らない対照実験を比較し、気孔の分布と蒸散量の関係について自分の言葉で考察を記述しなさい。',
+        deadline: futureDeadline2,
+        target_type: 'specific',
+        is_transcription: 0,
+        criteria_json: JSON.stringify(criteria3),
+        created_at: isoNow,
+        updated_at: isoNow,
+      },
+    ])
+    .select('id')
+    .order('id', { ascending: true });
+  if (asgErr) throw asgErr;
+
+  const a1Id = Number(insertedAssignments![0].id);
+  const a2Id = Number(insertedAssignments![1].id);
+  const a3Id = Number(insertedAssignments![2].id);
+
+  const targetsToInsert: Array<{ assignment_id: number; student_id: number }> = [];
+  for (const idx of [0, 1, 3, 6]) {
+    if (studentIds[idx]) {
+      targetsToInsert.push({ assignment_id: a3Id, student_id: studentIds[idx] });
     }
+  }
+  if (targetsToInsert.length > 0) {
+    const { error: tgtErr } = await supabase.from('assignment_targets').insert(targetsToInsert);
+    if (tgtErr) throw tgtErr;
+  }
 
-    const pastDeadline = new Date(now.getTime() - 2 * 24 * 60 * 60 * 1000).toISOString();
-    const futureDeadline1 = new Date(now.getTime() + 4 * 24 * 60 * 60 * 1000).toISOString();
-    const futureDeadline2 = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000).toISOString();
+  const extendedDeadline = new Date(new Date(pastDeadline).getTime() + 3 * 24 * 60 * 60 * 1000).toISOString();
+  const { error: extErr } = await supabase.from('deadline_extensions').insert({
+    assignment_id: a1Id,
+    student_id: studentIds[9],
+    extended_days: 3,
+    previous_deadline: pastDeadline,
+    new_deadline: extendedDeadline,
+    reason: '体調不良による公欠のため',
+    extended_by_name: '担当教員',
+    created_at: isoNow,
+  });
+  if (extErr) throw extErr;
 
-    const criteria1: GradingCriterion[] = [
-      { id: 'c1', name: '心情変化の読み取り', description: 'メロスの葛藤や信頼への変化を本文に沿って説明できているか', weight: 40 },
-      { id: 'c2', name: '本文の根拠の引用', description: '主張を支える具体的な場面やセリフに触れているか', weight: 30 },
-      { id: 'c3', name: '文章構成・表記', description: '主語と述語が対応し、誤字脱字なくまとめられているか', weight: 30 },
-    ];
+  const subTime1 = new Date(now.getTime() - 4 * 24 * 60 * 60 * 1000).toISOString();
+  const subTime2 = new Date(now.getTime() - 3 * 24 * 60 * 60 * 1000).toISOString();
 
-    const criteria2: GradingCriterion[] = [
-      { id: 't1', name: '漢字・仮名遣いの一致', description: '原文の歴史的仮名遣いや漢字を正確に書き写せているか', weight: 60 },
-      { id: 't2', name: '句読点・表記の正確さ', description: '読点（、）や句点（。）の位置に抜けや誤りがないか', weight: 40 },
-    ];
-
-    const criteria3: GradingCriterion[] = [
-      { id: 's1', name: '実験結果からの推論', description: '葉の表裏にワセリンを塗った実験の数値差から理由を考察できているか', weight: 50 },
-      { id: 's2', name: '対照実験の意義', description: '何も塗らない葉を用意する理由を論理的に述べているか', weight: 50 },
-    ];
-
-    const insertAssignment = db.prepare(
-      'INSERT INTO assignments (title, prompt, deadline, target_type, is_transcription, criteria_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
-    );
-
-    const a1Id = Number(
-      insertAssignment.run(
-        '国語：『走れメロス』心情変化と信頼の考察',
-        '『走れメロス』を読み、メロスが途中で挫けそうになりながらも再び走り出した理由と、王ディオニスの心の変化について、本文の具体的な場面を挙げながら200字〜400字程度でまとめなさい。',
-        pastDeadline,
-        'all',
-        0,
-        JSON.stringify(criteria1),
-        isoNow,
-        isoNow
-      ).lastInsertRowid
-    );
-
-    const a2Id = Number(
-      insertAssignment.run(
-        '古文書き写し：『竹取物語』冒頭',
-        '次の『竹取物語』冒頭の一節を、漢字・歴史的仮名遣い・句読点まで一字一句正確に書き写しなさい。\n\n「今は昔、竹取の翁といふものありけり。野山にまじりて竹を取りつつ、よろづのことに使ひけり。名をば、さぬきの造となむいひける。」',
-        futureDeadline1,
-        'all',
-        1,
-        JSON.stringify(criteria2),
-        isoNow,
-        isoNow
-      ).lastInsertRowid
-    );
-
-    const a3Id = Number(
-      insertAssignment.run(
-        '理科発展：植物の蒸散実験 考察まとめ',
-        '葉の表側・裏側・茎それぞれにワセリンを塗った3つの条件と、何も塗らない対照実験を比較し、気孔の分布と蒸散量の関係について自分の言葉で考察を記述しなさい。',
-        futureDeadline2,
-        'specific',
-        0,
-        JSON.stringify(criteria3),
-        isoNow,
-        isoNow
-      ).lastInsertRowid
-    );
-
-    const insertTarget = db.prepare('INSERT INTO assignment_targets (assignment_id, student_id) VALUES (?, ?)');
-    for (const idx of [0, 1, 3, 6]) {
-      if (studentIds[idx]) {
-        insertTarget.run(a3Id, studentIds[idx]);
-      }
-    }
-
-    // Add 1 sample deadline extension (+3 days) for student 10 (index 9) on Assignment 1
-    const extendedDeadline = new Date(new Date(pastDeadline).getTime() + 3 * 24 * 60 * 60 * 1000).toISOString();
-    db.prepare(
-      'INSERT INTO deadline_extensions (assignment_id, student_id, extended_days, previous_deadline, new_deadline, reason, extended_by_name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
-    ).run(a1Id, studentIds[9], 3, pastDeadline, extendedDeadline, '体調不良による公欠のため', '担当教員', isoNow);
-
-    const insertSubmission = db.prepare(`
-      INSERT INTO submissions (
-        assignment_id, student_id, attempt_number, content, status, score,
-        strengths, improvements, ungradable_reason, criteria_evaluations_json,
-        teacher_note, graded_by, submitted_at, graded_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-
-    const subTime1 = new Date(now.getTime() - 4 * 24 * 60 * 60 * 1000).toISOString();
-    const subTime2 = new Date(now.getTime() - 3 * 24 * 60 * 60 * 1000).toISOString();
-
-    // Student 1: 2 attempts (score 3 -> 5)
-    insertSubmission.run(
-      a1Id,
-      studentIds[0],
-      1,
-      'メロスはセリヌンティウスの信頼に応えるために走り続け、最後には王様も人を信じる気持ちを取り戻しました。',
-      'graded',
-      3,
-      '物語の主題である「信頼」を簡潔に捉えています。',
-      '途中で挫けそうになった具体的な場面や本文の引用を加えるとさらに説得力が増します。',
-      '',
-      JSON.stringify([
+  const submissionsToInsert = [
+    {
+      assignment_id: a1Id,
+      student_id: studentIds[0],
+      attempt_number: 1,
+      content: 'メロスはセリヌンティウスの信頼に応えるために走り続け、最後には王様も人を信じる気持ちを取り戻しました。',
+      status: 'graded',
+      score: 3,
+      strengths: '物語の主題である「信頼」を簡潔に捉えています。',
+      improvements: '途中で挫けそうになった具体的な場面や本文の引用を加えるとさらに説得力が増します。',
+      ungradable_reason: '',
+      criteria_evaluations_json: JSON.stringify([
         { criterionId: 'c1', criterionName: '心情変化の読み取り', score: 3, comment: '結論は合っていますが過程の説明が短いです。' },
         { criterionId: 'c2', criterionName: '本文の根拠の引用', score: 2, comment: '具体的な場面の引用が不足しています。' },
         { criterionId: 'c3', criterionName: '文章構成・表記', score: 4, comment: '読みやすく誤字もありません。' },
       ]),
-      '',
-      'ai',
-      subTime1,
-      subTime1
-    );
-
-    insertSubmission.run(
-      a1Id,
-      studentIds[0],
-      2,
-      'メロスは濁流や山賊に阻まれ「もう駄目だ」と一度は諦めかけましたが、友であるセリヌンティウスが自分を信じて待っていることを思い出し、再び立ち上がりました。また、最後まで約束を守り抜いたメロスの姿を見て、人を疑い続けていた王ディオニスも「わしも仲間にいれてくれ」と心を動かされ、人を信じる喜びを取り戻しました。',
-      'graded',
-      5,
-      'メロスが挫折から立ち直る契機と、王の改心の場面を本文の言葉を引用しながら的確に説明できています。',
-      '非常に完成度の高い回答です。段落分けや接続詞の使い方も自然で、論理的にまとまっています。',
-      '',
-      JSON.stringify([
+      teacher_note: '',
+      graded_by: 'ai',
+      submitted_at: subTime1,
+      graded_at: subTime1,
+    },
+    {
+      assignment_id: a1Id,
+      student_id: studentIds[0],
+      attempt_number: 2,
+      content: 'メロスは濁流や山賊に阻まれ「もう駄目だ」と一度は諦めかけましたが、友であるセリヌンティウスが自分を信じて待っていることを思い出し、再び立ち上がりました。また、最後まで約束を守り抜いたメロスの姿を見て、人を疑い続けていた王ディオニスも「わしも仲間にいれてくれ」と心を動かされ、人を信じる喜びを取り戻しました。',
+      status: 'graded',
+      score: 5,
+      strengths: 'メロスが挫折から立ち直る契機と、王の改心の場面を本文の言葉を引用しながら的確に説明できています。',
+      improvements: '非常に完成度の高い回答です。段落分けや接続詞の使い方も自然で、論理的にまとまっています。',
+      ungradable_reason: '',
+      criteria_evaluations_json: JSON.stringify([
         { criterionId: 'c1', criterionName: '心情変化の読み取り', score: 5, comment: '両者の心情変化を対比して深く捉えています。' },
         { criterionId: 'c2', criterionName: '本文の根拠の引用', score: 5, comment: 'セリフや場面を効果的に引用できています。' },
         { criterionId: 'c3', criterionName: '文章構成・表記', score: 5, comment: '誤字脱字がなく、構成も明確です。' },
       ]),
-      '',
-      'ai',
-      subTime2,
-      subTime2
-    );
-
-    // Students 2..7: graded submissions
-    const sampleData: Array<[number, string, number, string, string]> = [
+      teacher_note: '',
+      graded_by: 'ai',
+      submitted_at: subTime2,
+      graded_at: subTime2,
+    },
+    ...(
       [
-        1,
-        'メロスは体力も尽きかけた時、友人の信頼を裏切らないために走り切りました。王は二人の友情を見て考えを改めました。',
-        4,
-        'メロスの責任感と王の変化がわかりやすく述べられています。',
-        '王がなぜ考えを改めたのか、本文のセリフに触れると5点に近づきます。',
-      ],
-      [
-        2,
-        'メロスは途中で水を飲んで元気を取り戻し、王様のところまで間に合いました。最後にお互いを殴り合ったのが印象的でした。',
-        3,
-        '印象的な場面を挙げて自分の言葉で書けています。',
-        '内面の心情変化や「信頼」というテーマへの考察を深めましょう。',
-      ],
-      [
-        3,
-        '川が氾濫し山賊に襲われて絶望したメロスでしたが、フィロストラトスの言葉や泉の水によって友への信実を思い出し、太陽の沈む前に刑場へ到達しました。王はその真実の姿に打たれ、孤独な不信から解放されました。',
-        5,
-        '物語の転換点を押さえ、主題である「信実」と王の解放を的確に論じています。',
-        '特になし。非常に優れた考察です。',
-      ],
-      [
-        4,
-        'メロスは友との約束を守るため必死に走りました。王も最後には許してくれました。',
-        2,
-        '大まかなあらすじは把握できています。',
-        '文章量が不足しています。指定字数（200字以上）を意識して根拠を書き足しましょう。',
-      ],
-      [
-        5,
-        'メロスが走り直したのは、妹の結婚式を済ませた後の責任感と、自分を待っている親友を裏切れないという強い思いからです。王は処刑場での二人の姿を見て、人の心は信じられるものだと気づきました。',
-        4,
-        '行動の背景にある責任感と王の気づきがよく整理されています。',
-        '本文中の具体的な表現を一つ引用できるとさらに良くなります。',
-      ],
-      [
-        6,
-        '友情が大切だと思いました。メロスはすごいと思いました。',
-        2,
-        '感想の方向性は課題に沿っています。',
-        '感想文ではなく、本文の根拠を示した説明文として200字以上でまとめ直してください。',
-      ],
-    ];
-
-    for (const [idx, text, score, str, imp] of sampleData) {
-      insertSubmission.run(
-        a1Id,
-        studentIds[idx],
-        1,
-        text,
-        'graded',
-        score,
-        str,
-        imp,
-        '',
-        JSON.stringify([
-          { criterionId: 'c1', criterionName: '心情変化の読み取り', score, comment: str },
-          { criterionId: 'c2', criterionName: '本文の根拠の引用', score: Math.max(1, score - 1), comment: imp },
-          { criterionId: 'c3', criterionName: '文章構成・表記', score, comment: '文末表現が統一されています。' },
-        ]),
-        '',
-        'ai',
-        subTime2,
-        subTime2
-      );
-    }
-
-    // Student 8 (index 7): ungradable example so teacher review alert is immediately visible!
-    insertSubmission.run(
-      a1Id,
-      studentIds[7],
-      1,
-      'あああテスト未入力',
-      'ungradable',
-      null,
-      '',
-      '',
-      '提出文章がテスト文字列であり、課題に対する回答としての内容が読み取れないため採点できません。',
-      JSON.stringify([]),
-      '',
-      'ai',
-      subTime2,
-      subTime2
-    );
-
-    // Assignment 2 (transcription): 3 submissions
-    insertSubmission.run(
-      a2Id,
-      studentIds[0],
-      1,
-      '今は昔、竹取の翁といふものありけり。野山にまじりて竹を取りつつ、よろづのことに使ひけり。名をば、さぬきの造となむいひける。',
-      'graded',
-      5,
-      '漢字、歴史的仮名遣い、句読点まで一字一句正確に書き写せています。',
-      '誤りはありません。完璧な書き写しです。',
-      '',
-      JSON.stringify([
+        [1, 'メロスは体力も尽きかけた時、友人の信頼を裏切らないために走り切りました。王は二人の友情を見て考えを改めました。', 4, 'メロスの責任感と王の変化がわかりやすく述べられています。', '王がなぜ考えを改めたのか、本文のセリフに触れると5点に近づきます。'],
+        [2, 'メロスは途中で水を飲んで元気を取り戻し、王様のところまで間に合いました。最後にお互いを殴り合ったのが印象的でした。', 3, '印象的な場面を挙げて自分の言葉で書けています。', '内面の心情変化や「信頼」というテーマへの考察を深めましょう。'],
+        [3, '川が氾濫し山賊に襲われて絶望したメロスでしたが、フィロストラトスの言葉や泉の水によって友への信実を思い出し、太陽の沈む前に刑場へ到達しました。王はその真実の姿に打たれ、孤独な不信から解放されました。', 5, '物語の転換点を押さえ、主題である「信実」と王の解放を的確に論じています。', '特になし。非常に優れた考察です。'],
+        [4, 'メロスは友との約束を守るため必死に走りました。王も最後には許してくれました。', 2, '大まかなあらすじは把握できています。', '文章量が不足しています。指定字数（200字以上）を意識して根拠を書き足しましょう。'],
+        [5, 'メロスが走り直したのは、妹の結婚式を済ませた後の責任感と、自分を待っている親友を裏切れないという強い思いからです。王は処刑場での二人の姿を見て、人の心は信じられるものだと気づきました。', 4, '行動の背景にある責任感と王の気づきがよく整理されています。', '本文中の具体的な表現を一つ引用できるとさらに良くなります。'],
+        [6, '友情が大切だと思いました。メロスはすごいと思いました。', 2, '感想の方向性は課題に沿っています。', '感想文ではなく、本文の根拠を示した説明文として200字以上でまとめ直してください。'],
+      ] as Array<[number, string, number, string, string]>
+    ).map(([idx, text, score, str, imp]) => ({
+      assignment_id: a1Id,
+      student_id: studentIds[idx],
+      attempt_number: 1,
+      content: text,
+      status: 'graded',
+      score,
+      strengths: str,
+      improvements: imp,
+      ungradable_reason: '',
+      criteria_evaluations_json: JSON.stringify([
+        { criterionId: 'c1', criterionName: '心情変化の読み取り', score, comment: str },
+        { criterionId: 'c2', criterionName: '本文の根拠の引用', score: Math.max(1, score - 1), comment: imp },
+        { criterionId: 'c3', criterionName: '文章構成・表記', score, comment: '文末表現が統一されています。' },
+      ]),
+      teacher_note: '',
+      graded_by: 'ai',
+      submitted_at: subTime2,
+      graded_at: subTime2,
+    })),
+    {
+      assignment_id: a1Id,
+      student_id: studentIds[7],
+      attempt_number: 1,
+      content: 'あああテスト未入力',
+      status: 'ungradable',
+      score: null,
+      strengths: '',
+      improvements: '',
+      ungradable_reason: '提出文章がテスト文字列であり、課題に対する回答としての内容が読み取れないため採点できません。',
+      criteria_evaluations_json: JSON.stringify([]),
+      teacher_note: '',
+      graded_by: 'ai',
+      submitted_at: subTime2,
+      graded_at: subTime2,
+    },
+    {
+      assignment_id: a2Id,
+      student_id: studentIds[0],
+      attempt_number: 1,
+      content: '今は昔、竹取の翁といふものありけり。野山にまじりて竹を取りつつ、よろづのことに使ひけり。名をば、さぬきの造となむいひける。',
+      status: 'graded',
+      score: 5,
+      strengths: '漢字、歴史的仮名遣い、句読点まで一字一句正確に書き写せています。',
+      improvements: '誤りはありません。完璧な書き写しです。',
+      ungradable_reason: '',
+      criteria_evaluations_json: JSON.stringify([
         { criterionId: 't1', criterionName: '漢字・仮名遣いの一致', score: 5, comment: '歴史的仮名遣い（といふ、使ひ、なむ）まで完全一致しています。' },
         { criterionId: 't2', criterionName: '句読点・表記の正確さ', score: 5, comment: '句読点の位置も正確です。' },
       ]),
-      '',
-      'ai',
-      subTime2,
-      subTime2
-    );
-
-    insertSubmission.run(
-      a2Id,
-      studentIds[1],
-      1,
-      '今は昔、竹取の翁という者ありけり。野山にまじりて竹を取りつつ、よろづのことに使いけり。名をば、さぬきの造となむいひける。',
-      'graded',
-      3,
-      '全体の文脈と多くの表記は正しく書き写せています。',
-      '「といふ」「使ひけり」の歴史的仮名遣いが現代仮名遣い（「という」「使いけり」）になっており、「もの」が漢字「者」になっています。',
-      '',
-      JSON.stringify([
+      teacher_note: '',
+      graded_by: 'ai',
+      submitted_at: subTime2,
+      graded_at: subTime2,
+    },
+    {
+      assignment_id: a2Id,
+      student_id: studentIds[1],
+      attempt_number: 1,
+      content: '今は昔、竹取の翁という者ありけり。野山にまじりて竹を取りつつ、よろづのことに使いけり。名をば、さぬきの造となむいひける。',
+      status: 'graded',
+      score: 3,
+      strengths: '全体の文脈と多くの表記は正しく書き写せています。',
+      improvements: '「といふ」「使ひけり」の歴史的仮名遣いが現代仮名遣い（「という」「使いけり」）になっており、「もの」が漢字「者」になっています。',
+      ungradable_reason: '',
+      criteria_evaluations_json: JSON.stringify([
         { criterionId: 't1', criterionName: '漢字・仮名遣いの一致', score: 3, comment: '3箇所の表記揺れ・仮名遣いの誤りがあります。' },
         { criterionId: 't2', criterionName: '句読点・表記の正確さ', score: 4, comment: '句読点は正しく打てています。' },
       ]),
-      '',
-      'ai',
-      subTime2,
-      subTime2
-    );
-
-    insertSubmission.run(
-      a2Id,
-      studentIds[3],
-      1,
-      '今は昔、竹取の翁といふものありけり。野山にまじりて竹を取りつつ、よろづのことに使ひけり。名をば、さぬきの造となんいひける。',
-      'graded',
-      4,
-      'ほぼ正確に書き写せており、句読点も適切です。',
-      '末尾の「となむ」が「となん」になっています。原文通りに修正すると満点になります。',
-      '',
-      JSON.stringify([
+      teacher_note: '',
+      graded_by: 'ai',
+      submitted_at: subTime2,
+      graded_at: subTime2,
+    },
+    {
+      assignment_id: a2Id,
+      student_id: studentIds[3],
+      attempt_number: 1,
+      content: '今は昔、竹取の翁といふものありけり。野山にまじりて竹を取りつつ、よろづのことに使ひけり。名をば、さぬきの造となんいひける。',
+      status: 'graded',
+      score: 4,
+      strengths: 'ほぼ正確に書き写せており、句読点も適切です。',
+      improvements: '末尾の「となむ」が「となん」になっています。原文通りに修正すると満点になります。',
+      ungradable_reason: '',
+      criteria_evaluations_json: JSON.stringify([
         { criterionId: 't1', criterionName: '漢字・仮名遣いの一致', score: 4, comment: '1箇所のみ「なむ」が「なん」になっています。' },
         { criterionId: 't2', criterionName: '句読点・表記の正確さ', score: 5, comment: '句読点は完全一致です。' },
       ]),
-      '',
-      'ai',
-      subTime2,
-      subTime2
-    );
-  });
+      teacher_note: '',
+      graded_by: 'ai',
+      submitted_at: subTime2,
+      graded_at: subTime2,
+    },
+  ];
 
-  insertAll();
+  const { error: subErr } = await supabase.from('submissions').insert(submissionsToInsert);
+  if (subErr) throw subErr;
 }
 
-export function listClasses(): Array<{ grade: number; className: string }> {
-  const rows = db
-    .prepare('SELECT DISTINCT grade, class_name as className FROM students ORDER BY grade ASC, class_name ASC')
-    .all() as Array<{ grade: number; className: string }>;
-  return rows;
+export async function listClasses(): Promise<Array<{ grade: number; className: string }>> {
+  const supabase = getSupabase();
+  const { data, error } = await supabase
+    .from('students')
+    .select('grade, class_name')
+    .order('grade', { ascending: true })
+    .order('class_name', { ascending: true });
+  if (error) throw error;
+
+  const seen = new Set<string>();
+  const result: Array<{ grade: number; className: string }> = [];
+  for (const row of data ?? []) {
+    const key = `${row.grade}__${row.class_name}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      result.push({ grade: Number(row.grade), className: String(row.class_name) });
+    }
+  }
+  return result;
 }
 
-export function listStudents(filters?: { grade?: number; className?: string }): StudentRecord[] {
-  let sql = 'SELECT id, grade, class_name as className, attendance_no as attendanceNo, name, created_at as createdAt FROM students WHERE 1=1';
-  const params: Array<string | number> = [];
+export async function listStudents(filters?: { grade?: number; className?: string }): Promise<StudentRecord[]> {
+  const supabase = getSupabase();
+  let query = supabase
+    .from('students')
+    .select('id, grade, class_name, attendance_no, name, created_at');
+
   if (filters?.grade) {
-    sql += ' AND grade = ?';
-    params.push(filters.grade);
+    query = query.eq('grade', filters.grade);
   }
   if (filters?.className) {
-    sql += ' AND class_name = ?';
-    params.push(filters.className);
+    query = query.eq('class_name', filters.className);
   }
-  sql += ' ORDER BY grade ASC, class_name ASC, attendance_no ASC';
-  return db.prepare(sql).all(...params) as StudentRecord[];
-}
 
-export function getStudentById(studentId: number): StudentRecord | null {
-  const row = db
-    .prepare('SELECT id, grade, class_name as className, attendance_no as attendanceNo, name, created_at as createdAt FROM students WHERE id = ?')
-    .get(studentId) as StudentRecord | undefined;
-  return row ?? null;
-}
+  const { data, error } = await query
+    .order('grade', { ascending: true })
+    .order('class_name', { ascending: true })
+    .order('attendance_no', { ascending: true });
+  if (error) throw error;
 
-function mapAssignmentRow(row: {
-  id: number;
-  title: string;
-  prompt: string;
-  deadline: string;
-  target_type: 'all' | 'specific';
-  is_transcription: number;
-  criteria_json: string;
-  created_at: string;
-  updated_at: string;
-}, includePrivateMaterials: boolean): Assignment {
-  const targetRows = db
-    .prepare('SELECT student_id FROM assignment_targets WHERE assignment_id = ?')
-    .all(row.id) as Array<{ student_id: number }>;
-
-  const matSql = includePrivateMaterials
-    ? 'SELECT id, assignment_id as assignmentId, original_name as originalName, mime_type as mimeType, size_bytes as sizeBytes, is_public as isPublicInt, created_at as createdAt FROM materials WHERE assignment_id = ? ORDER BY id ASC'
-    : 'SELECT id, assignment_id as assignmentId, original_name as originalName, mime_type as mimeType, size_bytes as sizeBytes, is_public as isPublicInt, created_at as createdAt FROM materials WHERE assignment_id = ? AND is_public = 1 ORDER BY id ASC';
-
-  const matRows = db.prepare(matSql).all(row.id) as Array<{
-    id: number;
-    assignmentId: number;
-    originalName: string;
-    mimeType: string;
-    sizeBytes: number;
-    isPublicInt: number;
-    createdAt: string;
-  }>;
-
-  const materials: ReferenceMaterial[] = matRows.map((m) => ({
-    id: m.id,
-    assignmentId: m.assignmentId,
-    originalName: m.originalName,
-    mimeType: m.mimeType,
-    sizeBytes: m.sizeBytes,
-    isPublic: m.isPublicInt === 1,
-    createdAt: m.createdAt,
+  return (data ?? []).map((r) => ({
+    id: Number(r.id),
+    grade: Number(r.grade),
+    className: String(r.class_name),
+    attendanceNo: Number(r.attendance_no),
+    name: String(r.name),
+    createdAt: String(r.created_at),
   }));
+}
 
-  let criteria: GradingCriterion[] = [];
-  try {
-    criteria = JSON.parse(row.criteria_json) as GradingCriterion[];
-  } catch {
-    criteria = [];
-  }
-
+export async function getStudentById(studentId: number): Promise<StudentRecord | null> {
+  const supabase = getSupabase();
+  const { data, error } = await supabase
+    .from('students')
+    .select('id, grade, class_name, attendance_no, name, created_at')
+    .eq('id', studentId)
+    .maybeSingle();
+  if (error) throw error;
+  if (!data) return null;
   return {
-    id: row.id,
-    title: row.title,
-    prompt: row.prompt,
-    deadline: row.deadline,
-    targetType: row.target_type,
-    targetStudentIds: targetRows.map((t) => t.student_id),
-    isTranscription: row.is_transcription === 1,
-    criteria,
-    materials,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
+    id: Number(data.id),
+    grade: Number(data.grade),
+    className: String(data.class_name),
+    attendanceNo: Number(data.attendance_no),
+    name: String(data.name),
+    createdAt: String(data.created_at),
   };
 }
 
-export function listAssignments(includePrivateMaterials: boolean): Assignment[] {
-  const rows = db
-    .prepare('SELECT * FROM assignments ORDER BY created_at DESC, id DESC')
-    .all() as Array<{
-      id: number;
-      title: string;
-      prompt: string;
-      deadline: string;
-      target_type: 'all' | 'specific';
-      is_transcription: number;
-      criteria_json: string;
-      created_at: string;
-      updated_at: string;
-    }>;
-  return rows.map((r) => mapAssignmentRow(r, includePrivateMaterials));
+async function mapAssignmentRows(
+  rows: Array<{
+    id: number;
+    title: string;
+    prompt: string;
+    deadline: string;
+    target_type: 'all' | 'specific';
+    is_transcription: number;
+    criteria_json: string;
+    created_at: string;
+    updated_at: string;
+  }>,
+  includePrivateMaterials: boolean
+): Promise<Assignment[]> {
+  if (rows.length === 0) return [];
+  const supabase = getSupabase();
+  const ids = rows.map((r) => Number(r.id));
+
+  const { data: targetRows, error: tgtErr } = await supabase
+    .from('assignment_targets')
+    .select('assignment_id, student_id')
+    .in('assignment_id', ids);
+  if (tgtErr) throw tgtErr;
+
+  let matQuery = supabase
+    .from('materials')
+    .select('id, assignment_id, original_name, mime_type, size_bytes, is_public, created_at')
+    .in('assignment_id', ids)
+    .order('id', { ascending: true });
+  if (!includePrivateMaterials) {
+    matQuery = matQuery.eq('is_public', 1);
+  }
+  const { data: matRows, error: matErr } = await matQuery;
+  if (matErr) throw matErr;
+
+  const targetMap = new Map<number, number[]>();
+  for (const t of targetRows ?? []) {
+    const aid = Number(t.assignment_id);
+    if (!targetMap.has(aid)) targetMap.set(aid, []);
+    targetMap.get(aid)!.push(Number(t.student_id));
+  }
+
+  const matMap = new Map<number, ReferenceMaterial[]>();
+  for (const m of matRows ?? []) {
+    const aid = Number(m.assignment_id);
+    if (!matMap.has(aid)) matMap.set(aid, []);
+    matMap.get(aid)!.push({
+      id: Number(m.id),
+      assignmentId: aid,
+      originalName: String(m.original_name),
+      mimeType: String(m.mime_type),
+      sizeBytes: Number(m.size_bytes),
+      isPublic: Number(m.is_public) === 1,
+      createdAt: String(m.created_at),
+    });
+  }
+
+  return rows.map((row) => {
+    const aid = Number(row.id);
+    let criteria: GradingCriterion[] = [];
+    try {
+      criteria = JSON.parse(row.criteria_json) as GradingCriterion[];
+    } catch {
+      criteria = [];
+    }
+    return {
+      id: aid,
+      title: String(row.title),
+      prompt: String(row.prompt),
+      deadline: String(row.deadline),
+      targetType: row.target_type,
+      targetStudentIds: targetMap.get(aid) ?? [],
+      isTranscription: Number(row.is_transcription) === 1,
+      criteria,
+      materials: matMap.get(aid) ?? [],
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  });
 }
 
-export function getAssignmentById(id: number, includePrivateMaterials: boolean): Assignment | null {
-  const row = db.prepare('SELECT * FROM assignments WHERE id = ?').get(id) as
-    | {
-        id: number;
-        title: string;
-        prompt: string;
-        deadline: string;
-        target_type: 'all' | 'specific';
-        is_transcription: number;
-        criteria_json: string;
-        created_at: string;
-        updated_at: string;
-      }
-    | undefined;
-  if (!row) return null;
-  return mapAssignmentRow(row, includePrivateMaterials);
+export async function listAssignments(includePrivateMaterials: boolean): Promise<Assignment[]> {
+  const supabase = getSupabase();
+  const { data, error } = await supabase
+    .from('assignments')
+    .select('*')
+    .order('created_at', { ascending: false })
+    .order('id', { ascending: false });
+  if (error) throw error;
+  return mapAssignmentRows((data ?? []) as Parameters<typeof mapAssignmentRows>[0], includePrivateMaterials);
+}
+
+export async function getAssignmentById(id: number, includePrivateMaterials: boolean): Promise<Assignment | null> {
+  const supabase = getSupabase();
+  const { data, error } = await supabase
+    .from('assignments')
+    .select('*')
+    .eq('id', id)
+    .maybeSingle();
+  if (error) throw error;
+  if (!data) return null;
+  const list = await mapAssignmentRows([data as Parameters<typeof mapAssignmentRows>[0][0]], includePrivateMaterials);
+  return list[0] ?? null;
 }
 
 export function isStudentAssigned(assignment: Assignment, studentId: number): boolean {
@@ -641,35 +560,48 @@ function mapSubmissionRow(row: {
     criteriaEvaluations = [];
   }
   return {
-    id: row.id,
-    assignmentId: row.assignment_id,
-    studentId: row.student_id,
-    attemptNumber: row.attempt_number,
-    content: row.content,
+    id: Number(row.id),
+    assignmentId: Number(row.assignment_id),
+    studentId: Number(row.student_id),
+    attemptNumber: Number(row.attempt_number),
+    content: String(row.content),
     status: row.status,
-    score: row.score,
-    strengths: row.strengths,
-    improvements: row.improvements,
-    ungradableReason: row.ungradable_reason,
+    score: row.score === null ? null : Number(row.score),
+    strengths: String(row.strengths ?? ''),
+    improvements: String(row.improvements ?? ''),
+    ungradableReason: String(row.ungradable_reason ?? ''),
     criteriaEvaluations,
-    teacherNote: row.teacher_note,
+    teacherNote: String(row.teacher_note ?? ''),
     gradedBy: row.graded_by,
-    submittedAt: row.submitted_at,
-    gradedAt: row.graded_at,
+    submittedAt: String(row.submitted_at),
+    gradedAt: row.graded_at ? String(row.graded_at) : null,
   };
 }
 
-export function getExtensionsForStudentAssignment(assignmentId: number, studentId: number): DeadlineExtension[] {
-  return db
-    .prepare(
-      `SELECT id, assignment_id as assignmentId, student_id as studentId, extended_days as extendedDays,
-              previous_deadline as previousDeadline, new_deadline as newDeadline, reason,
-              extended_by_name as extendedByName, created_at as createdAt
-       FROM deadline_extensions
-       WHERE assignment_id = ? AND student_id = ?
-       ORDER BY id ASC`
-    )
-    .all(assignmentId, studentId) as DeadlineExtension[];
+export async function getExtensionsForStudentAssignment(
+  assignmentId: number,
+  studentId: number
+): Promise<DeadlineExtension[]> {
+  const supabase = getSupabase();
+  const { data, error } = await supabase
+    .from('deadline_extensions')
+    .select('*')
+    .eq('assignment_id', assignmentId)
+    .eq('student_id', studentId)
+    .order('id', { ascending: true });
+  if (error) throw error;
+
+  return (data ?? []).map((r) => ({
+    id: Number(r.id),
+    assignmentId: Number(r.assignment_id),
+    studentId: Number(r.student_id),
+    extendedDays: Number(r.extended_days),
+    previousDeadline: String(r.previous_deadline),
+    newDeadline: String(r.new_deadline),
+    reason: String(r.reason ?? ''),
+    extendedByName: String(r.extended_by_name),
+    createdAt: String(r.created_at),
+  }));
 }
 
 export function getEffectiveDeadline(baseDeadline: string, extensions: DeadlineExtension[]): string {
@@ -677,18 +609,30 @@ export function getEffectiveDeadline(baseDeadline: string, extensions: DeadlineE
   return extensions[extensions.length - 1].newDeadline;
 }
 
-export function getSubmissionsForStudentAssignment(assignmentId: number, studentId: number): Submission[] {
-  const rows = db
-    .prepare('SELECT * FROM submissions WHERE assignment_id = ? AND student_id = ? ORDER BY attempt_number DESC')
-    .all(assignmentId, studentId) as Array<Parameters<typeof mapSubmissionRow>[0]>;
-  return rows.map(mapSubmissionRow);
+export async function getSubmissionsForStudentAssignment(
+  assignmentId: number,
+  studentId: number
+): Promise<Submission[]> {
+  const supabase = getSupabase();
+  const { data, error } = await supabase
+    .from('submissions')
+    .select('*')
+    .eq('assignment_id', assignmentId)
+    .eq('student_id', studentId)
+    .order('attempt_number', { ascending: false });
+  if (error) throw error;
+  return (data ?? []).map((r) => mapSubmissionRow(r as Parameters<typeof mapSubmissionRow>[0]));
 }
 
-export function getSubmissionById(submissionId: number): Submission | null {
-  const row = db.prepare('SELECT * FROM submissions WHERE id = ?').get(submissionId) as
-    | Parameters<typeof mapSubmissionRow>[0]
-    | undefined;
-  return row ? mapSubmissionRow(row) : null;
+export async function getSubmissionById(submissionId: number): Promise<Submission | null> {
+  const supabase = getSupabase();
+  const { data, error } = await supabase
+    .from('submissions')
+    .select('*')
+    .eq('id', submissionId)
+    .maybeSingle();
+  if (error) throw error;
+  return data ? mapSubmissionRow(data as Parameters<typeof mapSubmissionRow>[0]) : null;
 }
 
 export function getHighestScore(submissions: Submission[]): number | null {
@@ -699,24 +643,24 @@ export function getHighestScore(submissions: Submission[]): number | null {
   return Math.max(...validScores);
 }
 
-export function getTeacherSubmissionMatrix(
+export async function getTeacherSubmissionMatrix(
   assignmentId: number,
   filters?: { grade?: number; className?: string }
-): TeacherSubmissionRow[] {
-  const assignment = getAssignmentById(assignmentId, true);
+): Promise<TeacherSubmissionRow[]> {
+  const assignment = await getAssignmentById(assignmentId, true);
   if (!assignment) return [];
 
-  const students = listStudents(filters);
+  const students = await listStudents(filters);
   const results: TeacherSubmissionRow[] = [];
 
   for (const student of students) {
     const assigned = isStudentAssigned(assignment, student.id);
     if (!assigned) continue;
 
-    const extensions = getExtensionsForStudentAssignment(assignmentId, student.id);
+    const extensions = await getExtensionsForStudentAssignment(assignmentId, student.id);
     const effectiveDeadline = getEffectiveDeadline(assignment.deadline, extensions);
     const totalExtendedDays = extensions.reduce((acc, e) => acc + e.extendedDays, 0);
-    const allSubmissions = getSubmissionsForStudentAssignment(assignmentId, student.id);
+    const allSubmissions = await getSubmissionsForStudentAssignment(assignmentId, student.id);
     const latestSubmission = allSubmissions[0] ?? null;
     const highestScore = getHighestScore(allSubmissions);
     const needsReview = latestSubmission?.status === 'ungradable';
@@ -739,17 +683,17 @@ export function getTeacherSubmissionMatrix(
   return results;
 }
 
-export function getStudentAssignmentsView(studentId: number): StudentAssignmentView[] {
-  const assignments = listAssignments(false);
+export async function getStudentAssignmentsView(studentId: number): Promise<StudentAssignmentView[]> {
+  const assignments = await listAssignments(false);
   const nowMs = Date.now();
   const views: StudentAssignmentView[] = [];
 
   for (const assignment of assignments) {
     if (!isStudentAssigned(assignment, studentId)) continue;
-    const extensions = getExtensionsForStudentAssignment(assignment.id, studentId);
+    const extensions = await getExtensionsForStudentAssignment(assignment.id, studentId);
     const effectiveDeadline = getEffectiveDeadline(assignment.deadline, extensions);
     const totalExtendedDays = extensions.reduce((acc, e) => acc + e.extendedDays, 0);
-    const submissions = getSubmissionsForStudentAssignment(assignment.id, studentId);
+    const submissions = await getSubmissionsForStudentAssignment(assignment.id, studentId);
     const latestSubmission = submissions[0] ?? null;
     const highestScore = getHighestScore(submissions);
     const isPastDeadline = new Date(effectiveDeadline).getTime() < nowMs;
@@ -771,12 +715,12 @@ export function getStudentAssignmentsView(studentId: number): StudentAssignmentV
   return views;
 }
 
-export function computeStudentAnnualAverage(studentId: number): {
+export async function computeStudentAnnualAverage(studentId: number): Promise<{
   annualAverage: number | null;
   gradedAssignmentCount: number;
   totalAssignedCount: number;
-} {
-  const views = getStudentAssignmentsView(studentId);
+}> {
+  const views = await getStudentAssignmentsView(studentId);
   const gradedScores = views.map((v) => v.highestScore).filter((s): s is number => s !== null);
   if (gradedScores.length === 0) {
     return {
@@ -794,19 +738,21 @@ export function computeStudentAnnualAverage(studentId: number): {
   };
 }
 
-export function calculateRelativeGrades(params: {
+export async function calculateRelativeGrades(params: {
   scopeType: 'annual' | 'assignment';
   assignmentId: number | null;
   aPct: number;
   bPct: number;
   cPct: number;
   publish?: boolean;
-}): GradeManagementData {
+}): Promise<GradeManagementData> {
   const { scopeType, assignmentId, aPct, bPct, cPct } = params;
   const nowIso = new Date().toISOString();
+  const supabase = getSupabase();
 
-  const allStudents = listStudents();
-  const assignment = scopeType === 'assignment' && assignmentId ? getAssignmentById(assignmentId, true) : null;
+  const allStudents = await listStudents();
+  const assignment =
+    scopeType === 'assignment' && assignmentId ? await getAssignmentById(assignmentId, true) : null;
 
   const eligibleRows: Array<{
     student: StudentRecord;
@@ -816,16 +762,15 @@ export function calculateRelativeGrades(params: {
   for (const student of allStudents) {
     if (scopeType === 'assignment') {
       if (!assignment || !isStudentAssigned(assignment, student.id)) continue;
-      const subs = getSubmissionsForStudentAssignment(assignment.id, student.id);
+      const subs = await getSubmissionsForStudentAssignment(assignment.id, student.id);
       const hi = getHighestScore(subs);
       eligibleRows.push({ student, metricScore: hi });
     } else {
-      const { annualAverage } = computeStudentAnnualAverage(student.id);
+      const { annualAverage } = await computeStudentAnnualAverage(student.id);
       eligibleRows.push({ student, metricScore: annualAverage });
     }
   }
 
-  // Sort scored students descending
   const scored = eligibleRows
     .filter((r) => r.metricScore !== null)
     .sort((x, y) => {
@@ -851,16 +796,27 @@ export function calculateRelativeGrades(params: {
     rankMap.set(item.student.id, rank);
   });
 
-  // Upsert grade_publications & student_relative_grades
-  const existingPub = (
+  const existingQuery =
     scopeType === 'annual'
-      ? db.prepare("SELECT * FROM grade_publications WHERE scope_type = 'annual' AND assignment_id IS NULL").get()
-      : db.prepare("SELECT * FROM grade_publications WHERE scope_type = 'assignment' AND assignment_id = ?").get(assignmentId)
-  ) as { id: number; is_published: number; published_at: string | null } | undefined;
+      ? supabase
+          .from('grade_publications')
+          .select('*')
+          .eq('scope_type', 'annual')
+          .is('assignment_id', null)
+          .maybeSingle()
+      : supabase
+          .from('grade_publications')
+          .select('*')
+          .eq('scope_type', 'assignment')
+          .eq('assignment_id', assignmentId!)
+          .maybeSingle();
+
+  const { data: existingPub, error: pubSelErr } = await existingQuery;
+  if (pubSelErr) throw pubSelErr;
 
   let pubId: number;
-  let isPublished = existingPub ? existingPub.is_published === 1 : false;
-  let publishedAt = existingPub?.published_at ?? null;
+  let isPublished = existingPub ? Number(existingPub.is_published) === 1 : false;
+  let publishedAt = existingPub?.published_at ? String(existingPub.published_at) : null;
 
   if (typeof params.publish === 'boolean') {
     isPublished = params.publish;
@@ -868,39 +824,55 @@ export function calculateRelativeGrades(params: {
   }
 
   if (!existingPub) {
-    const info = db
-      .prepare(
-        'INSERT INTO grade_publications (scope_type, assignment_id, a_pct, b_pct, c_pct, is_published, published_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
-      )
-      .run(
-        scopeType,
-        scopeType === 'assignment' ? assignmentId : null,
-        aPct,
-        bPct,
-        cPct,
-        isPublished ? 1 : 0,
-        publishedAt,
-        nowIso
-      );
-    pubId = Number(info.lastInsertRowid);
+    const { data: insPub, error: pubInsErr } = await supabase
+      .from('grade_publications')
+      .insert({
+        scope_type: scopeType,
+        assignment_id: scopeType === 'assignment' ? assignmentId : null,
+        a_pct: aPct,
+        b_pct: bPct,
+        c_pct: cPct,
+        is_published: isPublished ? 1 : 0,
+        published_at: publishedAt,
+        updated_at: nowIso,
+      })
+      .select('id')
+      .single();
+    if (pubInsErr) throw pubInsErr;
+    pubId = Number(insPub.id);
   } else {
-    pubId = existingPub.id;
-    db.prepare(
-      'UPDATE grade_publications SET a_pct = ?, b_pct = ?, c_pct = ?, is_published = ?, published_at = ?, updated_at = ? WHERE id = ?'
-    ).run(aPct, bPct, cPct, isPublished ? 1 : 0, publishedAt, nowIso, pubId);
+    pubId = Number(existingPub.id);
+    const { error: pubUpdErr } = await supabase
+      .from('grade_publications')
+      .update({
+        a_pct: aPct,
+        b_pct: bPct,
+        c_pct: cPct,
+        is_published: isPublished ? 1 : 0,
+        published_at: publishedAt,
+        updated_at: nowIso,
+      })
+      .eq('id', pubId);
+    if (pubUpdErr) throw pubUpdErr;
   }
 
-  const replaceGrades = db.transaction(() => {
-    db.prepare('DELETE FROM student_relative_grades WHERE publication_id = ?').run(pubId);
-    const ins = db.prepare(
-      'INSERT INTO student_relative_grades (publication_id, student_id, metric_score, rank_letter) VALUES (?, ?, ?, ?)'
-    );
-    for (const r of eligibleRows) {
-      const rank = r.metricScore !== null ? (rankMap.get(r.student.id) ?? 'C') : null;
-      ins.run(pubId, r.student.id, r.metricScore, rank);
-    }
-  });
-  replaceGrades();
+  const { error: delRelErr } = await supabase
+    .from('student_relative_grades')
+    .delete()
+    .eq('publication_id', pubId);
+  if (delRelErr) throw delRelErr;
+
+  const relRowsToInsert = eligibleRows.map((r) => ({
+    publication_id: pubId,
+    student_id: r.student.id,
+    metric_score: r.metricScore,
+    rank_letter: r.metricScore !== null ? (rankMap.get(r.student.id) ?? 'C') : null,
+  }));
+
+  if (relRowsToInsert.length > 0) {
+    const { error: insRelErr } = await supabase.from('student_relative_grades').insert(relRowsToInsert);
+    if (insRelErr) throw insRelErr;
+  }
 
   const rows: RelativeGradeRow[] = eligibleRows.map((r) => ({
     studentId: r.student.id,
@@ -933,76 +905,36 @@ export function calculateRelativeGrades(params: {
       studentCount: grp.items.length,
       gradedCount: graded.length,
       averageScore: avg,
-      countA: graded.filter((i) => i.rankLetter === 'A').length,
-      countB: graded.filter((i) => i.rankLetter === 'B').length,
-      countC: graded.filter((i) => i.rankLetter === 'C').length,
+      countA: grp.items.filter((i) => i.rankLetter === 'A').length,
+      countB: grp.items.filter((i) => i.rankLetter === 'B').length,
+      countC: grp.items.filter((i) => i.rankLetter === 'C').length,
+      ungradedCount: grp.items.filter((i) => i.metricScore === null).length,
     };
   });
+
+  const gradedAll = rows.filter((r) => r.metricScore !== null);
+  const overallAverage =
+    gradedAll.length > 0
+      ? Math.round((gradedAll.reduce((acc, i) => acc + (i.metricScore as number), 0) / gradedAll.length) * 100) / 100
+      : null;
 
   return {
     scopeType,
     assignmentId: scopeType === 'assignment' ? assignmentId : null,
+    assignmentTitle: assignment ? assignment.title : null,
     aPct,
     bPct,
     cPct,
     isPublished,
     publishedAt,
-    rows,
+    updatedAt: nowIso,
+    overallAverage,
+    totalStudents: rows.length,
+    gradedStudents: gradedAll.length,
+    countA: rows.filter((r) => r.rankLetter === 'A').length,
+    countB: rows.filter((r) => r.rankLetter === 'B').length,
+    countC: rows.filter((r) => r.rankLetter === 'C').length,
     classSummaries,
-  };
-}
-
-export function getStoredGradeManagement(scopeType: 'annual' | 'assignment', assignmentId: number | null): GradeManagementData {
-  const existingPub = (
-    scopeType === 'annual'
-      ? db.prepare("SELECT * FROM grade_publications WHERE scope_type = 'annual' AND assignment_id IS NULL").get()
-      : db.prepare("SELECT * FROM grade_publications WHERE scope_type = 'assignment' AND assignment_id = ?").get(assignmentId)
-  ) as { id: number; a_pct: number; b_pct: number; c_pct: number } | undefined;
-
-  return calculateRelativeGrades({
-    scopeType,
-    assignmentId,
-    aPct: existingPub?.a_pct ?? 25,
-    bPct: existingPub?.b_pct ?? 50,
-    cPct: existingPub?.c_pct ?? 25,
-  });
-}
-
-export function getStudentGradeSummary(studentId: number): StudentGradeSummary {
-  const { annualAverage, gradedAssignmentCount, totalAssignedCount } = computeStudentAnnualAverage(studentId);
-
-  const pubAnnual = db
-    .prepare(
-      `SELECT g.rank_letter as rankLetter, g.metric_score as metricScore, p.published_at as publishedAt
-       FROM grade_publications p
-       JOIN student_relative_grades g ON g.publication_id = p.id
-       WHERE p.scope_type = 'annual' AND p.is_published = 1 AND g.student_id = ? AND g.rank_letter IS NOT NULL`
-    )
-    .get(studentId) as { rankLetter: 'A' | 'B' | 'C'; metricScore: number | null; publishedAt: string | null } | undefined;
-
-  const pubAssignments = db
-    .prepare(
-      `SELECT p.assignment_id as assignmentId, a.title as assignmentTitle, g.rank_letter as rankLetter,
-              g.metric_score as metricScore, p.published_at as publishedAt
-       FROM grade_publications p
-       JOIN student_relative_grades g ON g.publication_id = p.id
-       JOIN assignments a ON a.id = p.assignment_id
-       WHERE p.scope_type = 'assignment' AND p.is_published = 1 AND g.student_id = ? AND g.rank_letter IS NOT NULL
-       ORDER BY a.created_at DESC`
-    )
-    .all(studentId) as Array<{
-    assignmentId: number;
-    assignmentTitle: string;
-    rankLetter: 'A' | 'B' | 'C';
-    metricScore: number | null;
-    publishedAt: string | null;
-  }>;
-
-  return {
-    annualAverage,
-    gradedAssignmentCount,
-    totalAssignedCount,
-    publishedAnnualGrade: pubAnnual ?? null,
-    publishedAssignmentGrades: pubAssignments,
+    rows,
   };
 }
