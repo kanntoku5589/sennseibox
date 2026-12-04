@@ -1,0 +1,6 @@
+{
+  "name": "まなびワークス — 学校課題提出・AI採点・成績管理",
+  "description": "教員と生徒のための課題提出・AI自動採点・再提出履歴・相対評価・Excel出力対応の校務学習支援システム",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
