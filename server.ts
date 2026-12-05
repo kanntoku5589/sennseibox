@@ -18,14 +18,13 @@ import {
 import {
   bootstrapEnvTeacherIfConfigured,
   calculateRelativeGrades,
+  computeStudentAnnualAverage,
   getAssignmentById,
   getEffectiveDeadline,
   getExtensionsForStudentAssignment,
   getHighestScore,
-  getStoredGradeManagement,
   getStudentAssignmentsView,
   getStudentById,
-  getStudentGradeSummary,
   getSubmissionById,
   getSupabase,
   getTeacherCount,
@@ -39,9 +38,8 @@ import {
   seedInitialClassData,
 } from './server/db.ts';
 import {
-  buildAssignmentExcelBuffer,
-  buildClassExcelBuffer,
-  buildStudentExcelBuffer,
+  buildClassGradebookWorkbook,
+  getGradeManagementForClass,
 } from './server/excelExport.ts';
 
 bootstrapEnvTeacherIfConfigured().catch((err) => {
