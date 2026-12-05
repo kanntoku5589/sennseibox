@@ -1,6 +1,6 @@
 import { GoogleGenAI, Type } from '@google/genai';
-import type { Assignment, CriterionEvaluation } from '../src/types.ts';
-import { db } from './db.ts';
+import type { Assignment, CriterionEvaluation, GradingCriterion } from '../src/types.ts';
+import { getSupabase, MATERIALS_BUCKET } from './db.ts';
 
 export interface AiGradingOutcome {
   isGradable: boolean;
@@ -11,218 +11,142 @@ export interface AiGradingOutcome {
   criteriaEvaluations: CriterionEvaluation[];
 }
 
-function getGeminiClient(): GoogleGenAI {
+function getAiClient(): GoogleGenAI {
   const apiKey = (process.env.GEMINI_API_KEY || '').trim();
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    throw new Error('GEMINI_API_KEY が設定されていません。Settings > Secrets パネルで API キーを確認してください。');
+  if (!apiKey) {
+    throw new Error('GEMINI_API_KEY が設定されていません。');
   }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
+  return new GoogleGenAI({ apiKey });
+}
+
+async function buildMaterialParts(assignmentId: number) {
+  const supabase = getSupabase();
+  const { data: mats, error } = await supabase
+    .from('materials')
+    .select('original_name, stored_name, mime_type')
+    .eq('assignment_id', assignmentId)
+    .order('id', { ascending: true });
+  if (error) throw error;
+
+  const parts: Array<{ inlineData: { data: string; mimeType: string } } | { text: string }> = [];
+
+  for (const m of mats ?? []) {
+    const storedName = String(m.stored_name || '');
+    const mimeType = String(m.mime_type || '');
+    const originalName = String(m.original_name || '資料');
+    if (!storedName || !mimeType) continue;
+
+    const { data: blob, error: dlErr } = await supabase.storage
+      .from(MATERIALS_BUCKET)
+      .download(storedName);
+    if (dlErr || !blob) continue;
+
+    const buf = Buffer.from(await blob.arrayBuffer());
+    parts.push({ text: `【参考資料: ${originalName}】` });
+    parts.push({
+      inlineData: {
+        data: buf.toString('base64'),
+        mimeType,
       },
-    },
+    });
+  }
+
+  return parts;
+}
+
+function normalizeCriteriaEvaluations(
+  rawEvals: unknown,
+  criteria: GradingCriterion[],
+  fallbackScore: number,
+  isGradable: boolean
+): CriterionEvaluation[] {
+  if (!isGradable || criteria.length === 0) {
+    return [];
+  }
+
+  const list = Array.isArray(rawEvals) ? rawEvals : [];
+  return criteria.map((c, idx) => {
+    const matched =
+      (list.find(
+        (item) =>
+          item &&
+          typeof item === 'object' &&
+          String((item as Record<string, unknown>).criterionId ?? '') === c.id
+      ) as Record<string, unknown> | undefined) ??
+      (list[idx] as Record<string, unknown> | undefined);
+
+    const rawScore = Number(matched?.score ?? fallbackScore);
+    const score = Number.isFinite(rawScore)
+      ? Math.max(1, Math.min(5, Math.round(rawScore)))
+      : Math.max(1, Math.min(5, Math.round(fallbackScore)));
+
+    const comment =
+      String(matched?.comment ?? '').trim() ||
+      `${c.name}の観点について評価しました。`;
+
+    return {
+      criterionId: c.id,
+      criterionName: c.name,
+      score,
+      comment,
+    };
   });
 }
 
-const SUPPORTED_INLINE_MIMES = new Set([
-  'application/pdf',
-  'image/png',
-  'image/jpeg',
-  'image/webp',
-  'image/gif',
-  'image/heic',
-  'image/heif',
-]);
-
-type MaterialRow = {
-  id: number;
-  original_name: string;
-  stored_name: string;
-  mime_type: string;
-};
-
-async function fetchMaterialsForAssignment(assignmentId: number): Promise<MaterialRow[]> {
-  const supabaseClient = (db as unknown as {
-    supabase?: {
-      from: (table: string) => {
-        select: (cols: string) => {
-          eq: (col: string, val: number) => {
-            order: (col: string, opts: { ascending: boolean }) => Promise<{ data: MaterialRow[] | null; error: unknown }>;
-          };
-        };
-      };
-    };
-  }).supabase;
-
-  if (supabaseClient) {
-    const { data, error } = await supabaseClient
-      .from('materials')
-      .select('id, original_name, stored_name, mime_type')
-      .eq('assignment_id', assignmentId)
-      .order('id', { ascending: true });
-    if (error) {
-      throw error;
-    }
-    return data ?? [];
-  }
-
-  return db
-    .prepare('SELECT id, original_name, stored_name, mime_type FROM materials WHERE assignment_id = ? ORDER BY id ASC')
-    .all(assignmentId) as MaterialRow[];
-}
-
-async function downloadMaterialBase64(storedName: string): Promise<string | null> {
-  const storageClient = (db as unknown as {
-    supabase?: {
-      storage: {
-        from: (bucket: string) => {
-          download: (path: string) => Promise<{ data: Blob | null; error: unknown }>;
-        };
-      };
-    };
-  }).supabase?.storage;
-
-  if (!storageClient) {
-    return null;
-  }
-
-  const { data, error } = await storageClient.from('materials').download(storedName);
-  if (error || !data) {
-    return null;
-  }
-
-  const arrayBuffer = await data.arrayBuffer();
-  return Buffer.from(arrayBuffer).toString('base64');
-}
-
-export async function gradeSubmissionWithAi(assignment: Assignment, studentText: string): Promise<AiGradingOutcome> {
-  const ai = getGeminiClient();
-
-  const materialRows = await fetchMaterialsForAssignment(assignment.id);
-
-  const parts: Array<
-    | { text: string }
-    | {
-        inlineData: {
-          mimeType: string;
-          data: string;
-        };
-      }
-  > = [];
-
-  const materialDescriptions: string[] = [];
-
-  for (const mat of materialRows) {
-    if (SUPPORTED_INLINE_MIMES.has(mat.mime_type)) {
-      const base64Data = await downloadMaterialBase64(mat.stored_name);
-      if (!base64Data) {
-        materialDescriptions.push(`- ${mat.original_name} (ファイルが見つかりません)`);
-        continue;
-      }
-      parts.push({
-        inlineData: {
-          mimeType: mat.mime_type,
-          data: base64Data,
-        },
-      });
-      materialDescriptions.push(`- ${mat.original_name} (${mat.mime_type}, 添付済み)`);
-    } else {
-      materialDescriptions.push(`- ${mat.original_name} (${mat.mime_type}, プレビュー非対応形式)`);
-    }
-  }
+export async function gradeSubmissionWithAi(
+  assignment: Assignment,
+  submissionContent: string
+): Promise<AiGradingOutcome> {
+  const ai = getAiClient();
+  const materialParts = await buildMaterialParts(assignment.id);
 
   const criteriaText =
     assignment.criteria.length > 0
       ? assignment.criteria
           .map(
-            (c, idx) =>
-              `${idx + 1}. [ID: ${c.id}] ${c.name}（比重 ${c.weight}%）: ${c.description || '基準に沿って評価'}`
+            (c, i) =>
+              `${i + 1}. [${c.id}] ${c.name}（配点比率: ${c.weight}%）: ${c.description || '観点に沿って評価'}`
           )
           .join('\n')
-      : '1. [ID: default] 課題内容への適合と正確さ（比重 100%）: 出題文の指示を満たしているか';
+      : '1. [c1] 課題への理解と正確さ（配点比率: 100%）: 出題文の指示に沿って回答できているか';
 
-  const transcriptionGuidance = assignment.isTranscription
-    ? `
-【重要：教科書書き写し課題モード】
-この課題は「教科書の文章を正確に書き写す課題」です。
-出題文または添付された参考資料（PDF・写真・画像）の本文と生徒の提出文章を一字一句照合してください。
-漢字・送り仮名・歴史的仮名遣い・句読点・改行の誤りや抜け・重複を厳密に確認し、具体的な誤り箇所を「改善点」で指摘してください。
-もし参考資料の画像・PDFが不鮮明・文字が潰れている・切れている等で原文を正確に読み取れない場合は、推測で仮採点せず必ず isGradable: false（採点不可）として理由を述べてください。`
-    : '';
+  const modeInstruction = assignment.isTranscription
+    ? 'この課題は「書き写し課題」です。漢字・仮名遣い・句読点・表記の一致度を厳密に確認し、誤字や脱字、仮名遣いの違いがあれば具体的に指摘してください。'
+    : 'この課題は「記述・考察課題」です。出題文の問いに対する論理構成、根拠の示し方、表現の適切さを評価してください。';
 
-  const promptText = `
-以下の課題に対する生徒の提出文章を採点してください。
+  const systemInstruction = [
+    'あなたは教育現場の優秀な採点補助AIです。生徒の提出物を公平・丁寧・建設的に採点してください。',
+    '点数は1〜5の整数（1: 要努力, 2: やや不足, 3: 標準, 4: 良好, 5: 非常に優秀）で評価してください。',
+    '提出物が空白・意味不明な文字列・課題と無関係なテスト入力などで採点不能な場合は、isGradable を false、score を null にし、ungradableReason に理由を簡潔に書いてください。',
+    '採点可能な場合は、isGradable を true、score を 1〜5 の整数にし、strengths（良い点）、improvements（改善点・アドバイス）、criteriaEvaluations（各評価基準ごとの評価）を出力してください。',
+    modeInstruction,
+  ].join('\n');
 
-【課題名】
-${assignment.title}
-
-【出題文・課題指示】
-${assignment.prompt}
-
-【採点基準】
-${criteriaText}
-
-【登録されている参考資料】
-${materialDescriptions.length > 0 ? materialDescriptions.join('\n') : 'なし'}
-${transcriptionGuidance}
-
-【生徒の提出文章】
-"""
-${studentText}
-"""
-`.trim();
-
-  parts.push({ text: promptText });
-
-  const systemInstruction = `
-あなたは日本の学校で指導する公平で丁寧な教員です。生徒の提出文章を、設定された採点基準および参考資料（PDFや写真・画像）に基づいて5段階（1〜5の整数）で評価してください。
-
-採点ルール:
-1. 【採点不可の判定（最優先）】
-   以下のいずれかに該当する場合は、無理に仮採点（1〜5の点数付け）を行わず、必ず isGradable = false、score = null としてください:
-- 添付された参考資料（PDF・写真・画像）が不鮮明・文字が読めない・破損している等で照合や判断ができない場合
-- 生徒の提出文章が意味不明な文字列（「あああ」「テスト」等の無意味入力）や課題と全く無関係で評価不能な場合
-- 採点基準が曖昧・矛盾しており客観的な採点基準を適用できない場合
-   isGradable = false の場合、ungradableReason に「なぜ採点できないのか」「生徒・教員に確認してほしいこと」を具体的に日本語で記述してください。
-2. 【採点可能な場合】
-   isGradable = true とし、score に 1〜5 の整数（5: 大変優秀、4: 良好、3: 標準、2: 要改善、1: 不十分）を設定してください。
-   strengths に「良い点」、improvements に「改善点・次へのアドバイス」を生徒が読んで前向きに改善できるよう丁寧に記述してください。
-   criteriaEvaluations には、設定されたすべての採点基準について criterionId, criterionName, score (1〜5), comment を必ず含めてください。
-3. 出力は指定された JSON スキーマに厳密に従ってください。
-`.trim();
+  const promptText = [
+    `【課題名】${assignment.title}`,
+    `【出題文】\n${assignment.prompt}`,
+    `【評価基準】\n${criteriaText}`,
+    `【生徒の提出内容】\n${submissionContent}`,
+  ].join('\n\n');
 
   const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
-    contents: { parts },
+    model: 'gemini-2.5-flash',
+    contents: [
+      ...materialParts,
+      { text: promptText },
+    ],
     config: {
       systemInstruction,
+      temperature: 0.2,
       responseMimeType: 'application/json',
       responseSchema: {
         type: Type.OBJECT,
         properties: {
-          isGradable: {
-            type: Type.BOOLEAN,
-            description: '採点可能なら true、資料不鮮明や判断不能で採点不可なら false',
-          },
-          score: {
-            type: Type.INTEGER,
-            nullable: true,
-            description: 'isGradable が true の場合は 1〜5 の整数。false の場合は null。',
-          },
-          strengths: {
-            type: Type.STRING,
-            description: '提出文章の良い点（採点不可の場合は空文字可）',
-          },
-          improvements: {
-            type: Type.STRING,
-            description: '改善点や書き直しのヒント（採点不可の場合は空文字可）',
-          },
-          ungradableReason: {
-            type: Type.STRING,
-            description: 'isGradable が false の場合の具体的な理由（true の場合は空文字）',
-          },
+          isGradable: { type: Type.BOOLEAN },
+          score: { type: Type.INTEGER, nullable: true },
+          strengths: { type: Type.STRING },
+          improvements: { type: Type.STRING },
+          ungradableReason: { type: Type.STRING },
           criteriaEvaluations: {
             type: Type.ARRAY,
             items: {
@@ -237,52 +161,55 @@ ${studentText}
             },
           },
         },
-        required: ['isGradable', 'strengths', 'improvements', 'ungradableReason', 'criteriaEvaluations'],
+        required: ['isGradable', 'score', 'strengths', 'improvements', 'ungradableReason', 'criteriaEvaluations'],
       },
     },
   });
 
-  const rawText = (response.text ?? '').trim();
+  const rawText = (response.text || '').trim();
   if (!rawText) {
-    throw new Error('AI採点エンジンから空の応答が返されました。');
+    throw new Error('AIからの応答が空でした。');
   }
 
-  const parsed = JSON.parse(rawText) as {
-    isGradable?: boolean;
-    score?: number | null;
-    strengths?: string;
-    improvements?: string;
-    ungradableReason?: string;
-    criteriaEvaluations?: CriterionEvaluation[];
-  };
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(rawText) as Record<string, unknown>;
+  } catch {
+    throw new Error('AI採点結果のJSON解析に失敗しました。');
+  }
 
   const isGradable = Boolean(parsed.isGradable);
   if (!isGradable) {
     return {
       isGradable: false,
       score: null,
-      strengths: parsed.strengths ?? '',
-      improvements: parsed.improvements ?? '',
-      ungradableReason:
-        parsed.ungradableReason?.trim() || 'AIが基準や資料から正確な判断を行えなかったため採点不可としました。',
+      strengths: '',
+      improvements: '',
+      ungradableReason: String(parsed.ungradableReason ?? '').trim() || '提出内容から採点対象となる回答を確認できませんでした。',
       criteriaEvaluations: [],
     };
   }
 
-  const clampedScore = Math.min(5, Math.max(1, Math.round(Number(parsed.score ?? 3))));
-  const cleanCriteria = (parsed.criteriaEvaluations ?? []).map((ce) => ({
-    criterionId: String(ce.criterionId ?? ''),
-    criterionName: String(ce.criterionName ?? ''),
-    score: Math.min(5, Math.max(1, Math.round(Number(ce.score ?? clampedScore)))),
-    comment: String(ce.comment ?? ''),
-  }));
+  const rawScore = Number(parsed.score);
+  const score = Number.isFinite(rawScore)
+    ? Math.max(1, Math.min(5, Math.round(rawScore)))
+    : 3;
+
+  const strengths = String(parsed.strengths ?? '').trim() || '課題の意図に沿って回答できています。';
+  const improvements = String(parsed.improvements ?? '').trim() || 'さらに具体的な根拠や説明を加えるとより良くなります。';
+  const criteriaEvaluations = normalizeCriteriaEvaluations(
+    parsed.criteriaEvaluations,
+    assignment.criteria,
+    score,
+    true
+  );
 
   return {
     isGradable: true,
-    score: clampedScore,
-    strengths: String(parsed.strengths ?? ''),
-    improvements: String(parsed.improvements ?? ''),
+    score,
+    strengths,
+    improvements,
     ungradableReason: '',
-    criteriaEvaluations: cleanCriteria,
+    criteriaEvaluations,
   };
 }
