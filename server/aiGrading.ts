@@ -1,8 +1,6 @@
 import { GoogleGenAI, Type } from '@google/genai';
-import fs from 'fs';
-import path from 'path';
 import type { Assignment, CriterionEvaluation } from '../src/types.ts';
-import { db, UPLOADS_DIR } from './db.ts';
+import { db } from './db.ts';
 
 export interface AiGradingOutcome {
   isGradable: boolean;
@@ -38,17 +36,71 @@ const SUPPORTED_INLINE_MIMES = new Set([
   'image/heif',
 ]);
 
+type MaterialRow = {
+  id: number;
+  original_name: string;
+  stored_name: string;
+  mime_type: string;
+};
+
+async function fetchMaterialsForAssignment(assignmentId: number): Promise<MaterialRow[]> {
+  const supabaseClient = (db as unknown as {
+    supabase?: {
+      from: (table: string) => {
+        select: (cols: string) => {
+          eq: (col: string, val: number) => {
+            order: (col: string, opts: { ascending: boolean }) => Promise<{ data: MaterialRow[] | null; error: unknown }>;
+          };
+        };
+      };
+    };
+  }).supabase;
+
+  if (supabaseClient) {
+    const { data, error } = await supabaseClient
+      .from('materials')
+      .select('id, original_name, stored_name, mime_type')
+      .eq('assignment_id', assignmentId)
+      .order('id', { ascending: true });
+    if (error) {
+      throw error;
+    }
+    return data ?? [];
+  }
+
+  return db
+    .prepare('SELECT id, original_name, stored_name, mime_type FROM materials WHERE assignment_id = ? ORDER BY id ASC')
+    .all(assignmentId) as MaterialRow[];
+}
+
+async function downloadMaterialBase64(storedName: string): Promise<string | null> {
+  const storageClient = (db as unknown as {
+    supabase?: {
+      storage: {
+        from: (bucket: string) => {
+          download: (path: string) => Promise<{ data: Blob | null; error: unknown }>;
+        };
+      };
+    };
+  }).supabase?.storage;
+
+  if (!storageClient) {
+    return null;
+  }
+
+  const { data, error } = await storageClient.from('materials').download(storedName);
+  if (error || !data) {
+    return null;
+  }
+
+  const arrayBuffer = await data.arrayBuffer();
+  return Buffer.from(arrayBuffer).toString('base64');
+}
+
 export async function gradeSubmissionWithAi(assignment: Assignment, studentText: string): Promise<AiGradingOutcome> {
   const ai = getGeminiClient();
 
-  const materialRows = db
-    .prepare('SELECT id, original_name, stored_name, mime_type FROM materials WHERE assignment_id = ? ORDER BY id ASC')
-    .all(assignment.id) as Array<{
-      id: number;
-      original_name: string;
-      stored_name: string;
-      mime_type: string;
-    }>;
+  const materialRows = await fetchMaterialsForAssignment(assignment.id);
 
   const parts: Array<
     | { text: string }
@@ -63,20 +115,16 @@ export async function gradeSubmissionWithAi(assignment: Assignment, studentText:
   const materialDescriptions: string[] = [];
 
   for (const mat of materialRows) {
-    const resolvedPath = path.resolve(UPLOADS_DIR, mat.stored_name);
-    if (!resolvedPath.startsWith(UPLOADS_DIR + path.sep)) {
-      continue;
-    }
-    if (!fs.existsSync(resolvedPath)) {
-      materialDescriptions.push(`- ${mat.original_name} (ファイルが見つかりません)`);
-      continue;
-    }
     if (SUPPORTED_INLINE_MIMES.has(mat.mime_type)) {
-      const fileBuf = fs.readFileSync(resolvedPath);
+      const base64Data = await downloadMaterialBase64(mat.stored_name);
+      if (!base64Data) {
+        materialDescriptions.push(`- ${mat.original_name} (ファイルが見つかりません)`);
+        continue;
+      }
       parts.push({
         inlineData: {
           mimeType: mat.mime_type,
-          data: fileBuf.toString('base64'),
+          data: base64Data,
         },
       });
       materialDescriptions.push(`- ${mat.original_name} (${mat.mime_type}, 添付済み)`);
@@ -134,9 +182,9 @@ ${studentText}
 採点ルール:
 1. 【採点不可の判定（最優先）】
    以下のいずれかに該当する場合は、無理に仮採点（1〜5の点数付け）を行わず、必ず isGradable = false、score = null としてください:
-   - 添付された参考資料（PDF・写真・画像）が不鮮明・文字が読めない・破損している等で照合や判断ができない場合
-   - 生徒の提出文章が意味不明な文字列（「あああ」「テスト」等の無意味入力）や課題と全く無関係で評価不能な場合
-   - 採点基準が曖昧・矛盾しており客観的な採点基準を適用できない場合
+- 添付された参考資料（PDF・写真・画像）が不鮮明・文字が読めない・破損している等で照合や判断ができない場合
+- 生徒の提出文章が意味不明な文字列（「あああ」「テスト」等の無意味入力）や課題と全く無関係で評価不能な場合
+- 採点基準が曖昧・矛盾しており客観的な採点基準を適用できない場合
    isGradable = false の場合、ungradableReason に「なぜ採点できないのか」「生徒・教員に確認してほしいこと」を具体的に日本語で記述してください。
 2. 【採点可能な場合】
    isGradable = true とし、score に 1〜5 の整数（5: 大変優秀、4: 良好、3: 標準、2: 要改善、1: 不十分）を設定してください。
