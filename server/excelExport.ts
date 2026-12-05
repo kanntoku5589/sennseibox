@@ -1,260 +1,142 @@
 import ExcelJS from 'exceljs';
-import {
-  computeStudentAnnualAverage,
-  getAssignmentById,
-  getHighestScore,
-  getStoredGradeManagement,
-  getStudentById,
-  getStudentAssignmentsView,
-  getTeacherSubmissionMatrix,
-  isStudentAssigned,
-  listAssignments,
-  listStudents,
-} from './db.ts';
+import type { GradeManagementSettings } from '../src/types.ts';
+import { getSupabase } from './db.ts';
 
-function styleHeaderRow(row: ExcelJS.Row): void {
-  row.font = { bold: true, color: { argb: 'FFFFFFFF' }, size: 11 };
-  row.fill = {
-    type: 'pattern',
-    pattern: 'solid',
-    fgColor: { argb: 'FF1E3A5F' },
-  };
-  row.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
-  row.height = 24;
+const DEFAULT_GRADE_SETTINGS: GradeManagementSettings = {
+  classId: 0,
+  relativeWeights: {
+    knowledge: 34,
+    thinking: 33,
+    attitude: 33,
+  },
+  gradeThresholds: {
+    A: 80,
+    B: 60,
+    C: 40,
+  },
+};
+
+export async function getGradeManagementForClass(
+  classId: number
+): Promise<GradeManagementSettings> {
+  const supabase = getSupabase();
+  const { data, error } = await supabase
+    .from('grade_management')
+    .select('settings_json')
+    .eq('class_id', classId)
+    .maybeSingle();
+
+  if (error || !data?.settings_json) {
+    return { ...DEFAULT_GRADE_SETTINGS, classId };
+  }
+
+  try {
+    const parsed =
+      typeof data.settings_json === 'string'
+        ? JSON.parse(data.settings_json)
+        : data.settings_json;
+    return {
+      ...DEFAULT_GRADE_SETTINGS,
+      ...parsed,
+      classId,
+      relativeWeights: {
+        ...DEFAULT_GRADE_SETTINGS.relativeWeights,
+        ...(parsed?.relativeWeights ?? {}),
+      },
+      gradeThresholds: {
+        ...DEFAULT_GRADE_SETTINGS.gradeThresholds,
+        ...(parsed?.gradeThresholds ?? {}),
+      },
+    };
+  } catch {
+    return { ...DEFAULT_GRADE_SETTINGS, classId };
+  }
 }
 
-export async function buildClassExcelBuffer(filters?: { grade?: number; className?: string }): Promise<Buffer> {
-  const wb = new ExcelJS.Workbook();
-  wb.creator = 'まなびワークス';
-  wb.created = new Date();
+export async function buildClassGradebookWorkbook(classId: number): Promise<Buffer> {
+  const supabase = getSupabase();
 
-  const students = listStudents(filters);
-  const assignments = listAssignments(true);
-  const annualGradeData = getStoredGradeManagement('annual', null);
-  const rankMap = new Map(annualGradeData.rows.map((r) => [r.studentId, r]));
+  const [{ data: classRow }, { data: students }, { data: assignments }, { data: submissions }] =
+    await Promise.all([
+      supabase.from('classes').select('id, name').eq('id', classId).maybeSingle(),
+      supabase
+        .from('students')
+        .select('id, student_number, name')
+        .eq('class_id', classId)
+        .order('student_number', { ascending: true }),
+      supabase
+        .from('assignments')
+        .select('id, title, max_score')
+        .eq('class_id', classId)
+        .order('id', { ascending: true }),
+      supabase
+        .from('submissions')
+        .select('id, student_id, assignment_id, score, ai_score, status')
+        .order('id', { ascending: true }),
+    ]);
 
-  // Sheet 1: 生徒別一覧・課題別得点
-  const ws = wb.addWorksheet('クラス別成績一覧');
+  const settings = await getGradeManagementForClass(classId);
+
+  const workbook = new ExcelJS.Workbook();
+  const sheetTitle = String(classRow?.name || `Class_${classId}`).slice(0, 31);
+  const sheet = workbook.addWorksheet(sheetTitle);
+
+  const assignmentList = assignments ?? [];
+  const studentList = students ?? [];
+  const submissionList = submissions ?? [];
+
+  const scoreMap = new Map<string, number | null>();
+  for (const sub of submissionList) {
+    const key = `${sub.student_id}:${sub.assignment_id}`;
+    const finalScore =
+      typeof sub.score === 'number'
+        ? sub.score
+        : typeof sub.ai_score === 'number'
+          ? sub.ai_score
+          : null;
+    scoreMap.set(key, finalScore);
+  }
+
   const headers = [
-    '学年',
-    'クラス',
     '出席番号',
     '氏名',
-    ...assignments.map((a) => `${a.title} (最高点)`),
-    '年間平均点',
-    `相対評価 (${annualGradeData.isPublished ? '公開済' : '未公開'})`,
+    ...assignmentList.map((a) => `${a.title} (${a.max_score ?? 100}点)`),
+    '平均点',
+    '評定目安',
   ];
-  ws.addRow(headers);
-  styleHeaderRow(ws.getRow(1));
+  sheet.addRow(headers);
 
-  for (const s of students) {
-    const views = getStudentAssignmentsView(s.id);
-    const viewMap = new Map(views.map((v) => [v.assignment.id, v]));
-    const { annualAverage } = computeStudentAnnualAverage(s.id);
-    const rel = rankMap.get(s.id);
-
-    const rowValues: Array<string | number | null> = [
-      s.grade,
-      s.className,
-      s.attendanceNo,
-      s.name,
-      ...assignments.map((a) => {
-        if (!isStudentAssigned(a, s.id)) return '対象外';
-        const v = viewMap.get(a.id);
-        if (!v || v.submissionCount === 0) return '未提出';
-        if (v.highestScore !== null) return v.highestScore;
-        return v.latestSubmission?.status === 'ungradable' ? '採点不可' : '未採点';
-      }),
-      annualAverage ?? '-',
-      rel?.rankLetter ?? '-',
-    ];
-    ws.addRow(rowValues);
-  }
-
-  ws.columns.forEach((col, i) => {
-    col.width = i === 3 ? 16 : i >= 4 && i < 4 + assignments.length ? 22 : 13;
-  });
-
-  // Sheet 2: クラス別集計
-  const wsSum = wb.addWorksheet('クラス別集計');
-  wsSum.addRow(['学年', 'クラス', '在籍数', '採点対象人数', 'クラス平均点', 'A評価人数', 'B評価人数', 'C評価人数']);
-  styleHeaderRow(wsSum.getRow(1));
-
-  const targetSummaries = annualGradeData.classSummaries.filter((c) => {
-    if (filters?.grade && c.grade !== filters.grade) return false;
-    if (filters?.className && c.className !== filters.className) return false;
-    return true;
-  });
-
-  for (const cs of targetSummaries) {
-    wsSum.addRow([
-      cs.grade,
-      cs.className,
-      cs.studentCount,
-      cs.gradedCount,
-      cs.averageScore ?? '-',
-      cs.countA,
-      cs.countB,
-      cs.countC,
-    ]);
-  }
-  wsSum.columns.forEach((col) => {
-    col.width = 15;
-  });
-
-  const arrayBuffer = await wb.xlsx.writeBuffer();
-  return Buffer.from(arrayBuffer);
-}
-
-export async function buildAssignmentExcelBuffer(
-  assignmentId: number,
-  filters?: { grade?: number; className?: string }
-): Promise<Buffer> {
-  const wb = new ExcelJS.Workbook();
-  wb.creator = 'まなびワークス';
-  wb.created = new Date();
-
-  const assignment = getAssignmentById(assignmentId, true);
-  if (!assignment) {
-    throw new Error('課題が見つかりません。');
-  }
-
-  const rows = getTeacherSubmissionMatrix(assignmentId, filters);
-  const relData = getStoredGradeManagement('assignment', assignmentId);
-  const rankMap = new Map(relData.rows.map((r) => [r.studentId, r.rankLetter]));
-
-  const ws = wb.addWorksheet('課題別提出状況');
-  ws.addRow([
-    '学年',
-    'クラス',
-    '出席番号',
-    '氏名',
-    '提出状況',
-    '提出回数',
-    '締切延長(日)',
-    '有効提出期限',
-    '採用点数(最高点)',
-    '相対評価',
-    '最新採点状態',
-    '良い点',
-    '改善点・採点不可理由',
-  ]);
-  styleHeaderRow(ws.getRow(1));
-
-  const statusLabel = (s?: string) => {
-    if (!s) return '未提出';
-    if (s === 'graded') return 'AI採点済';
-    if (s === 'teacher_edited') return '教員確認/修正済';
-    if (s === 'ungradable') return '採点不可(要確認)';
-    return '処理中';
-  };
-
-  for (const r of rows) {
-    const latest = r.latestSubmission;
-    ws.addRow([
-      r.student.grade,
-      r.student.className,
-      r.student.attendanceNo,
-      r.student.name,
-      r.submissionCount > 0 ? '提出済' : '未提出',
-      r.submissionCount,
-      r.totalExtendedDays > 0 ? `+${r.totalExtendedDays}日` : 'なし',
-      new Date(r.effectiveDeadline).toLocaleString('ja-JP'),
-      r.highestScore ?? '-',
-      rankMap.get(r.student.id) ?? '-',
-      statusLabel(latest?.status),
-      latest?.strengths ?? '',
-      latest?.status === 'ungradable' ? latest.ungradableReason : (latest?.improvements ?? ''),
-    ]);
-  }
-
-  ws.columns.forEach((col, idx) => {
-    if (idx === 11 || idx === 12) col.width = 36;
-    else if (idx === 7) col.width = 20;
-    else if (idx === 3 || idx === 10) col.width = 16;
-    else col.width = 13;
-  });
-
-  const arrayBuffer = await wb.xlsx.writeBuffer();
-  return Buffer.from(arrayBuffer);
-}
-
-export async function buildStudentExcelBuffer(studentId: number): Promise<Buffer> {
-  const student = getStudentById(studentId);
-  if (!student) {
-    throw new Error('生徒が見つかりません。');
-  }
-
-  const wb = new ExcelJS.Workbook();
-  wb.creator = 'まなびワークス';
-  wb.created = new Date();
-
-  const { annualAverage, gradedAssignmentCount, totalAssignedCount } = computeStudentAnnualAverage(studentId);
-  const annualRel = getStoredGradeManagement('annual', null);
-  const relRow = annualRel.rows.find((r) => r.studentId === studentId);
-
-  const wsSummary = wb.addWorksheet('生徒サマリー');
-  wsSummary.addRow(['項目', '内容']);
-  styleHeaderRow(wsSummary.getRow(1));
-  wsSummary.addRow(['学年・クラス', `${student.grade}年${student.className}`]);
-  wsSummary.addRow(['出席番号', student.attendanceNo]);
-  wsSummary.addRow(['氏名', student.name]);
-  wsSummary.addRow(['対象課題数', totalAssignedCount]);
-  wsSummary.addRow(['採点済み課題数', gradedAssignmentCount]);
-  wsSummary.addRow(['年間平均点', annualAverage ?? '-']);
-  wsSummary.addRow(['年間相対評価', relRow?.rankLetter ?? '-']);
-  wsSummary.columns.forEach((col, idx) => {
-    col.width = idx === 0 ? 22 : 28;
-  });
-
-  const wsDetail = wb.addWorksheet('課題・再提出履歴');
-  wsDetail.addRow([
-    '課題名',
-    '提出回数',
-    '提出日時',
-    '状態',
-    '点数(1〜5)',
-    '良い点',
-    '改善点・採点不可理由',
-    '提出文章',
-  ]);
-  styleHeaderRow(wsDetail.getRow(1));
-
-  const views = getStudentAssignmentsView(studentId);
-  for (const v of views) {
-    if (v.submissions.length === 0) {
-      wsDetail.addRow([v.assignment.title, 0, '-', '未提出', '-', '', '', '']);
-    } else {
-      for (const sub of v.submissions) {
-        const st =
-          sub.status === 'graded'
-            ? 'AI採点済'
-            : sub.status === 'teacher_edited'
-              ? '教員修正済'
-              : sub.status === 'ungradable'
-                ? '採点不可'
-                : '保留';
-        wsDetail.addRow([
-          v.assignment.title,
-          `${sub.attemptNumber}回目`,
-          new Date(sub.submittedAt).toLocaleString('ja-JP'),
-          st,
-          sub.score ?? '-',
-          sub.strengths,
-          sub.status === 'ungradable' ? sub.ungradableReason : sub.improvements,
-          sub.content,
-        ]);
+  for (const st of studentList) {
+    const scores: number[] = [];
+    const assignmentCells = assignmentList.map((a) => {
+      const val = scoreMap.get(`${st.id}:${a.id}`);
+      if (typeof val === 'number' && Number.isFinite(val)) {
+        scores.push(val);
+        return val;
       }
+      return '';
+    });
+
+    const avg =
+      scores.length > 0
+        ? Math.round((scores.reduce((acc, n) => acc + n, 0) / scores.length) * 10) / 10
+        : null;
+
+    let rank = '-';
+    if (avg !== null) {
+      if (avg >= settings.gradeThresholds.A) rank = 'A';
+      else if (avg >= settings.gradeThresholds.B) rank = 'B';
+      else if (avg >= settings.gradeThresholds.C) rank = 'C';
+      else rank = 'D';
     }
+
+    sheet.addRow([st.student_number ?? '', st.name ?? '', ...assignmentCells, avg ?? '', rank]);
   }
 
-  wsDetail.columns.forEach((col, idx) => {
-    if (idx === 0) col.width = 28;
-    else if (idx === 5 || idx === 6 || idx === 7) col.width = 36;
-    else if (idx === 2) col.width = 20;
-    else col.width = 14;
+  sheet.columns.forEach((col) => {
+    col.width = 18;
   });
 
-  const arrayBuffer = await wb.xlsx.writeBuffer();
+  const arrayBuffer = await workbook.xlsx.writeBuffer();
   return Buffer.from(arrayBuffer);
 }
